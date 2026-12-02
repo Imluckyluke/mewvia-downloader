@@ -1,0 +1,14 @@
+aiogram>=3.28,<4
+aiohttp>=3.10,<4
+pydantic>=2.10,<3
+pydantic-settings>=2.8,<3
+structlog>=25,<27
+SQLAlchemy>=2.0,<2.1
+aiosqlite>=0.20,<1
+redis>=5,<9
+mutagen>=1.47,<2
+yt-dlp[default]>=2026.6.9,<2027
+gallery-dl>=1.28,<2
+curl-cffi>=0.10,<1
+requests[socks]>=2.32,<3
+shazamio>=0.8,<1

@@ -1,0 +1,84 @@
+"""Daily per-user conversion quota.
+
+The admin sets `daily_quota` (0 = unlimited). Features call
+:func:`check_daily_quota` before starting a heavy job; when the user already
+reached the limit today, the helper answers the quota notice and the caller
+returns early. Only successful-today conversions count — failures and
+yesterday's work never punish the user.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+from aiogram.types import CallbackQuery, Message
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.logging import get_logger
+from app.core.settings_store import get_settings_store
+from app.core.units import fa_digits
+from app.db.models.conversion import Conversion
+
+log = get_logger(__name__)
+
+
+async def _daily_quota() -> int:
+    """Resolve the daily cap: runtime setting first, environment fallback.
+
+    The parent application exposes ``daily_quota`` as an environment setting,
+    while the admin panel may override it at runtime. A missing DB/Redis must not
+    silently disable the quota, so fall back to the environment value.
+    """
+    try:
+        quota = await get_settings_store().get_int("daily_quota", -1)
+        if quota >= 0:
+            return quota
+    except Exception:
+        pass
+    try:
+        from app.config import get_settings
+
+        return max(0, int(get_settings().daily_quota))
+    except Exception:
+        return 0
+
+
+async def remaining_quota(session: AsyncSession, user_id: int) -> int | None:
+    """Quota left for today, or None when unlimited (quota = 0 / unset)."""
+    quota = await _daily_quota()
+    if quota <= 0:
+        return None
+    day_ago = datetime.now(UTC) - timedelta(days=1)
+    used = (
+        await session.execute(
+            select(func.count(Conversion.id)).where(
+                Conversion.telegram_id == user_id,
+                Conversion.status == "success",
+                Conversion.created_at >= day_ago,
+            )
+        )
+    ).scalar_one()
+    return max(0, quota - int(used))
+
+
+async def check_daily_quota(
+    session: AsyncSession,
+    user_id: int,
+    target: Message | CallbackQuery,
+) -> bool:
+    """True when the user may proceed; answers the notice and returns False at the cap."""
+    left = await remaining_quota(session, user_id)
+    if left is None or left > 0:
+        return True
+    quota = await _daily_quota()
+    notice = (
+        f"⚠️ <b>سهمیه روزانه‌ات تموم شده</b>\n\n"
+        f"سقف امروز: <code>{fa_digits(str(quota))}</code> تبدیل — فردا دوباره بیا! 🎵"
+    )
+    log.info("daily_quota_exhausted", user_id=user_id, quota=quota)
+    if isinstance(target, CallbackQuery):
+        await target.answer("سهمیه روزانه‌ات تموم شده! فردا دوباره بیا.", show_alert=True)
+    elif isinstance(target, Message):
+        await target.answer(notice)
+    return False

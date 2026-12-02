@@ -1,0 +1,26 @@
+[Unit]
+Description=Mewvia Standalone Telegram Downloader
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mewvia-downloader
+Group=mewvia-downloader
+WorkingDirectory=/opt/mewvia-downloader
+Environment=DATA_DIR=/var/lib/mewvia-downloader
+Environment=HOME=/var/lib/mewvia-downloader
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/mewvia-downloader/.venv/bin/python -m app
+Restart=on-failure
+RestartSec=5
+StateDirectory=mewvia-downloader
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

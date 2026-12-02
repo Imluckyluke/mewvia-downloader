@@ -1,0 +1,264 @@
+"""Downloader router dispatch, ownership and URL-filter tests (offline)."""
+
+from __future__ import annotations
+
+import importlib
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from aiogram.enums import ChatType
+
+from app.media.downloader import DownloadInfo
+
+r = importlib.import_module("app.features.downloader.router")
+
+
+class DummyRegistry:
+    def text(self, slot: str) -> str:
+        return f"[{slot}]"
+
+    def custom_id(self, slot: str):
+        return None
+
+    def fallback(self, slot: str) -> str:
+        return f"[{slot}]"
+
+
+def _info(**overrides) -> DownloadInfo:
+    values = {
+        "url": "https://www.tiktok.com/@user/video/123",
+        "platform_key": "tiktok",
+        "platform_name": "تیک‌تاک",
+        "platform_icon": "🎵",
+        "title": "Title",
+        "duration_seconds": 30,
+        "duration_str": "0:30",
+        "uploader": "Uploader",
+        "thumbnail_url": None,
+        "is_video": True,
+        "is_audio_only": False,
+        "is_gallery": False,
+    }
+    values.update(overrides)
+    return DownloadInfo(**values)
+
+
+class _FakeMessage:
+    def __init__(self, chat_id: int = 7) -> None:
+        self.chat = SimpleNamespace(id=chat_id, type=ChatType.PRIVATE)
+        self.message_id = 1
+        self.from_user = SimpleNamespace(id=1, first_name="User")
+        self.reply = AsyncMock(return_value=None)
+        self.edit_text = AsyncMock(return_value=None)
+        self.answer = AsyncMock(return_value=None)
+
+
+async def _run_handle_url(monkeypatch, info: DownloadInfo):
+    handler = getattr(r, "_handle_url_input", None)
+    if handler is None:  # pragma: no cover - defensive for future renames
+        pytest.skip("router URL handler not present")
+
+    performed: list[dict] = []
+
+    async def _perform(**kwargs):
+        performed.append(kwargs)
+
+    async def _ready():
+        return DummyRegistry()
+
+    class _Progress:
+        @classmethod
+        async def start(cls, **kwargs):
+            return None
+
+    monkeypatch.setattr(r, "probe_media_url", AsyncMock(return_value=info))
+    monkeypatch.setattr(r, "check_daily_quota", AsyncMock(return_value=True))
+    monkeypatch.setattr(r, "ready_registry", _ready)
+    monkeypatch.setattr(r, "ProgressController", _Progress)
+    monkeypatch.setattr(r, "_perform_download", _perform)
+    monkeypatch.setattr(r, "store_download_context", AsyncMock())
+    monkeypatch.setattr(r, "create_token", lambda: "a1b2c3d4")
+
+    message = _FakeMessage()
+    settings = SimpleNamespace(
+        tmp_dir=None,
+        bot_username="MewviaTestBot",
+        upload_limit=1000,
+        job_timeout=10,
+    )
+    await handler(message, info.url, AsyncMock(), AsyncMock(), settings)
+    return performed, message
+
+
+@pytest.mark.parametrize(
+    ("overrides", "action"),
+    [
+        ({}, "video"),
+        (
+            {
+                "url": "https://soundcloud.com/artist/track",
+                "platform_key": "soundcloud",
+                "is_video": False,
+                "is_audio_only": True,
+            },
+            "audio",
+        ),
+        (
+            {
+                "url": "https://twitter.com/user/status/123",
+                "platform_key": "twitter",
+                "is_video": False,
+                "is_gallery": True,
+            },
+            "gallery",
+        ),
+        (
+            {
+                "url": "https://open.spotify.com/track/abc",
+                "platform_key": "spotify",
+                "is_video": False,
+                "is_audio_only": True,
+            },
+            "spotify_track",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_auto_download_dispatches_media_mode(monkeypatch, overrides, action) -> None:
+    performed, _ = await _run_handle_url(monkeypatch, _info(**overrides))
+
+    assert len(performed) == 1
+    assert performed[0]["action"] == action
+    assert performed[0]["ctx"]["url"] == _info(**overrides).url
+
+
+@pytest.mark.asyncio
+async def test_playlist_is_interactive_and_does_not_auto_download(monkeypatch) -> None:
+    info = _info(
+        url="https://www.youtube.com/playlist?list=abc",
+        platform_key="youtube",
+        platform_name="یوتیوب",
+        is_playlist=True,
+        playlist_count=2,
+        playlist_items=(
+            {"title": "One", "url": "https://example.com/1"},
+            {"title": "Two", "url": "https://example.com/2"},
+        ),
+    )
+
+    performed, message = await _run_handle_url(monkeypatch, info)
+
+    assert performed == []
+    assert message.reply.await_count == 2
+    card = message.reply.await_args_list[-1].args[0]
+    assert "دانلود" in card
+
+
+def test_context_owner_mismatch_rules() -> None:
+    assert r._context_owner_mismatch({"user_id": 1, "chat_id": 2}, 2, 2) is True
+    assert r._context_owner_mismatch({"user_id": 1, "chat_id": 2}, 1, 3) is True
+    assert r._context_owner_mismatch({"user_id": 1, "chat_id": 2}, 1, 2) is False
+    assert r._context_owner_mismatch({}, 1, 2) is False
+    # Non-integer/absent ownership metadata must not reject anything.
+    assert r._context_owner_mismatch({"user_id": "1", "chat_id": None}, 9, 9) is False
+
+
+@pytest.mark.asyncio
+async def test_execute_download_rejects_foreign_callback(monkeypatch) -> None:
+    monkeypatch.setattr(r, "Message", _FakeMessage)
+    ctx = {"url": "https://example.com/v.mp4", "user_id": 111, "chat_id": 7}
+    monkeypatch.setattr(r, "get_download_context", AsyncMock(return_value=ctx))
+    perform = AsyncMock()
+    quota = AsyncMock(return_value=True)
+    monkeypatch.setattr(r, "_perform_download", perform)
+    monkeypatch.setattr(r, "check_daily_quota", quota)
+
+    query = SimpleNamespace(
+        message=_FakeMessage(chat_id=7),
+        from_user=SimpleNamespace(id=222),
+        answer=AsyncMock(),
+    )
+    callback = SimpleNamespace(action="video", token="a1b2c3d4")
+
+    await r.execute_download(
+        query, callback, bot=AsyncMock(), session=AsyncMock(), settings=SimpleNamespace()
+    )
+
+    query.answer.assert_awaited_once_with("این دکمه برای درخواست شما ثبت نشده است.", show_alert=True)
+    perform.assert_not_awaited()
+    quota.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cancel_download_rejects_foreign_callback(monkeypatch) -> None:
+    monkeypatch.setattr(r, "Message", _FakeMessage)
+    ctx = {"url": "https://example.com/v.mp4", "user_id": 111, "chat_id": 7}
+    monkeypatch.setattr(r, "get_download_context", AsyncMock(return_value=ctx))
+    edit_status = AsyncMock(return_value=True)
+    monkeypatch.setattr(r, "_edit_status", edit_status)
+
+    query = SimpleNamespace(
+        message=_FakeMessage(chat_id=7),
+        from_user=SimpleNamespace(id=222),
+        answer=AsyncMock(),
+    )
+
+    await r.cancel_download(query, SimpleNamespace(token="a1b2c3d4"))
+
+    query.answer.assert_awaited_once_with("این دکمه برای درخواست شما ثبت نشده است.", show_alert=True)
+    edit_status.assert_not_awaited()
+
+
+class _FilterMessage:
+    def __init__(self, text: str, chat_type=ChatType.PRIVATE) -> None:
+        self.text = text
+        self.chat = SimpleNamespace(type=chat_type)
+
+
+@pytest.mark.asyncio
+async def test_url_filter_group_only_accepts_supported_platforms() -> None:
+    filter_obj = r.ContainsMediaUrlFilter()
+
+    supported = await filter_obj(
+        _FilterMessage(
+            "این ریلز رو ببینید: https://www.instagram.com/reel/DeO_JgKIVYt/",
+            ChatType.SUPERGROUP,
+        )
+    )
+    assert supported == {
+        "extracted_url": "https://www.instagram.com/reel/DeO_JgKIVYt/"
+    }
+
+    assert (
+        await filter_obj(
+            _FilterMessage("خبر: https://zoomit.ir/tech/1234", ChatType.SUPERGROUP)
+        )
+        is False
+    )
+    assert (
+        await filter_obj(
+            _FilterMessage("عضو شوید https://t.me/some_channel", ChatType.GROUP)
+        )
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_url_filter_ignores_commands_and_unsafe_urls_private_or_group() -> None:
+    filter_obj = r.ContainsMediaUrlFilter()
+    assert await filter_obj(_FilterMessage("/dl https://youtu.be/abc")) is False
+    assert await filter_obj(_FilterMessage("http://127.0.0.1/stream.mp4")) is False
+    assert (
+        await filter_obj(
+            _FilterMessage("http://localhost/music.mp3", ChatType.SUPERGROUP)
+        )
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_url_filter_private_chat_accepts_public_generic_link() -> None:
+    filter_obj = r.ContainsMediaUrlFilter()
+    result = await filter_obj(_FilterMessage("look at https://example.com/page"))
+    assert result == {"extracted_url": "https://example.com/page"}

@@ -1,0 +1,73 @@
+"""Start a single polling process for the standalone Telegram bot."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+
+from aiogram.types import BotCommand
+from pydantic import ValidationError
+from sqlalchemy import event
+
+from app.bot import build_bot, create_dispatcher
+from app.cache.redis import close_redis, init_redis
+from app.config import get_settings
+from app.core.logging import get_logger, setup_logging
+from app.db.base import Base
+from app.db.session import dispose_engine, get_sessionmaker, init_engine
+
+
+async def main() -> None:
+    try:
+        settings = get_settings()
+        bot = build_bot(settings)
+    except (ValidationError, ValueError):
+        raise SystemExit("Invalid configuration. Check BOT_TOKEN and .env.example.") from None
+
+    setup_logging(settings.log_level, settings.log_json)
+    log = get_logger(__name__)
+    engine = init_engine(settings)
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def sqlite_pragmas(conn, _record):
+        cursor = conn.cursor()
+        try:
+            cursor.execute("PRAGMA busy_timeout = 5000")
+        finally:
+            cursor.close()
+
+    try:
+        settings.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        settings.tmp_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        settings.cookie_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if settings.redis_url:
+            await init_redis(settings).ping()
+
+        factory = get_sessionmaker()
+        dispatcher = create_dispatcher(settings, factory)
+        async with engine.begin() as connection:
+            await connection.exec_driver_sql("PRAGMA journal_mode = WAL")
+            await connection.run_sync(Base.metadata.create_all)
+
+        settings.bot_username = (await bot.me()).username or ""
+        await bot.delete_webhook()
+        await bot.set_my_commands(
+            [
+                BotCommand(command="start", description="راهنما"),
+                BotCommand(command="dl", description="دانلود با لینک"),
+                BotCommand(command="music", description="جست‌وجوی آهنگ"),
+                BotCommand(command="lyrics", description="متن آهنگ"),
+                BotCommand(command="shazam", description="تشخیص آهنگ"),
+            ]
+        )
+        log.info("standalone_downloader_start", username=settings.bot_username)
+        await dispatcher.start_polling(bot, allowed_updates=dispatcher.resolve_used_update_types(), close_bot_session=False)
+    finally:
+        await bot.session.close()
+        await close_redis()
+        await dispose_engine()
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    asyncio.run(main())
