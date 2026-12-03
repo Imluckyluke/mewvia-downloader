@@ -23,8 +23,9 @@ from app.core.logging import get_logger
 log = get_logger(__name__)
 
 HOME = (
-    "<b>🎬 دانلودر میویا</b>\n\n"
+    "<b>🎬 دانلودر</b>\n\n"
     "لینک ویدیو، آهنگ، پلی‌لیست یا پست رو بفرست، یا از /dl استفاده کن.\n"
+    "زیر فایل دانلودشده، دکمه‌های آهنگ و متن آهنگ رو بزن.\n"
     "🎵 /music — جست‌وجوی آهنگ\n"
     "📝 /lyrics — متن آهنگ\n"
     "🎙 /shazam — تشخیص آهنگ (در پاسخ به فایل صوتی یا ویدیو)"
@@ -57,9 +58,11 @@ class DatabaseMiddleware(BaseMiddleware):
         self.factory = factory
 
     async def __call__(self, handler: Callable[..., Awaitable[Any]], event: Any, data: dict) -> Any:
-        async with self.factory.begin() as session:
+        async with self.factory() as session:
             data["session"] = session
-            return await handler(event, data)
+            result = await handler(event, data)
+            await session.commit()
+            return result
 
 
 def build_bot(settings: Settings) -> Bot:
@@ -118,6 +121,7 @@ def create_dispatcher(
     settings: Settings, session_factory: async_sessionmaker[AsyncSession] | None = None
 ) -> Dispatcher:
     from app.admin.cookies_router import router as cookies_router
+    from app.features.downloader.music_buttons import router as music_buttons_router
     from app.features.downloader.router import router as downloader_router
     from app.features.music_search.router import router as music_router
     from app.features.shazam.router import router as shazam_router
@@ -130,5 +134,7 @@ def create_dispatcher(
         dispatcher.update.outer_middleware(DatabaseMiddleware(session_factory))
     dispatcher.callback_query.outer_middleware(GroupPanelGuardMiddleware())
     # Specific commands and FSM inputs take precedence over URL auto-detection.
-    dispatcher.include_routers(_home_router(), cookies_router, music_router, shazam_router, downloader_router)
+    dispatcher.include_routers(
+        _home_router(), cookies_router, music_router, shazam_router, music_buttons_router, downloader_router,
+    )
     return dispatcher

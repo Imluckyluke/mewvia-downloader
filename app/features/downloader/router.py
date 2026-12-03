@@ -28,6 +28,7 @@ from aiogram.types import (
     FSInputFile,
     InputMediaPhoto,
     InputMediaVideo,
+    InlineKeyboardMarkup,
     Message,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -39,11 +40,8 @@ from app.core.logging import get_logger
 from app.core.quota import check_daily_quota
 from app.core.units import fa_digits, human_bytes
 from app.db.repo import ConversionRepo, InstagramCookieRepo
-from app.features.downloader.action_keyboards import (
-    build_audio_actions_kb,
-    build_photo_actions_kb,
-    build_video_actions_kb,
-)
+from app.features.downloader.action_keyboards import build_photo_actions_kb
+from app.features.downloader.music_buttons import music_keyboard, prepare_preview
 from app.features.registry import Feature, register
 from app.filters import IsAdmin
 from app.media.downloader import (
@@ -64,7 +62,6 @@ from app.media.downloader import (
 from app.media.jobs import run_media_job
 from app.media.kinds import MediaKind
 from app.media.lyrics import (
-    build_full_lyrics_message,
     embed_lyrics_to_mp3,
     fetch_lyrics,
 )
@@ -243,7 +240,9 @@ async def _perform_download(
                 except Exception:
                     pass
 
-                video_kb = build_video_actions_kb(registry)
+                video_kb = await music_keyboard(
+                    chat_id, user_id, "video", preview=await prepare_preview(downloaded_file, work_dir, settings),
+                )
                 sent_video = await bot.send_video(
                     chat_id=chat_id,
                     video=FSInputFile(downloaded_file),
@@ -253,7 +252,7 @@ async def _perform_download(
                     duration=v_dur,
                     supports_streaming=True,
                     reply_to_message_id=reply_to_id,
-                    reply_markup=video_kb.as_markup(),
+                    reply_markup=video_kb,
                 )
 
                 if sent_video and sent_video.video:
@@ -297,7 +296,7 @@ async def _perform_download(
                     )
                     return
 
-                uploader = ctx.get("uploader") or "Mewvia"
+                uploader = str(ctx.get("uploader") or "")
                 dur_secs = ctx.get("duration_seconds")
                 dur_int = (
                     int(dur_secs) if isinstance(dur_secs, (int, float)) and dur_secs > 0 else None
@@ -313,7 +312,7 @@ async def _perform_download(
                     audio_caption_lines.append(
                         f"{registry.text('audio')} <b>{html.quote(title)}</b>"
                     )
-                if uploader and uploader not in ("Mewvia", "Unknown"):
+                if uploader and uploader != "Unknown":
                     audio_caption_lines.append(
                         f"{registry.text('user')} <b>سازنده:</b> {html.quote(str(uploader))}"
                     )
@@ -322,15 +321,15 @@ async def _perform_download(
                 )
                 caption = "\n\n".join(audio_caption_lines)
 
-                audio_kb = build_audio_actions_kb(registry)
+                audio_kb = await music_keyboard(chat_id, user_id, "audio", title=title, artist=str(uploader), lyrics=lyrics or "")
                 sent_audio = await bot.send_audio(
                     chat_id=chat_id,
                     audio=FSInputFile(downloaded_file),
                     title=title[:64],
-                    performer=str(uploader)[:64],
+                    performer=uploader[:64] or None,
                     caption=caption[:1024],
                     reply_to_message_id=reply_to_id,
-                    reply_markup=audio_kb.as_markup(),
+                    reply_markup=audio_kb,
                 )
 
                 if sent_audio and sent_audio.audio:
@@ -344,18 +343,6 @@ async def _perform_download(
                         file_id=sent_audio.audio.file_id,
                         file_size=sent_audio.audio.file_size or 0,
                     )
-
-                # Send lyrics in follow-up reply message if available
-                if lyrics and sent_audio:
-                    lyrics_msg = build_full_lyrics_message(title, str(uploader), lyrics, registry)
-                    try:
-                        await bot.send_message(
-                            chat_id=chat_id,
-                            text=lyrics_msg,
-                            reply_to_message_id=sent_audio.message_id,
-                        )
-                    except Exception as l_exc:
-                        log.warning("send_lyrics_reply_failed", error=str(l_exc))
 
             elif action == "gallery":
 
@@ -402,7 +389,9 @@ async def _perform_download(
                         except Exception:
                             pass
 
-                        video_kb = build_video_actions_kb(registry)
+                        video_kb = await music_keyboard(
+                            chat_id, user_id, "video", preview=await prepare_preview(single_file, work_dir, settings),
+                        )
                         sent_v = await bot.send_video(
                             chat_id=chat_id,
                             video=FSInputFile(single_file),
@@ -412,7 +401,7 @@ async def _perform_download(
                             duration=v_dur,
                             supports_streaming=True,
                             reply_to_message_id=reply_to_id,
-                            reply_markup=video_kb.as_markup(),
+                            reply_markup=video_kb,
                         )
                         if sent_v and sent_v.video:
                             await store_panel(
@@ -497,6 +486,10 @@ async def _perform_download(
                                     duration=v_dur,
                                     supports_streaming=True,
                                     reply_to_message_id=reply_to_id,
+                                    reply_markup=await music_keyboard(
+                                        chat_id, user_id, "video",
+                                        preview=await prepare_preview(single_item, work_dir, settings),
+                                    ),
                                 )
                             else:
                                 await bot.send_photo(
@@ -505,11 +498,31 @@ async def _perform_download(
                                     reply_to_message_id=reply_to_id,
                                 )
                         else:
-                            await bot.send_media_group(
+                            album = await bot.send_media_group(
                                 chat_id=chat_id,
                                 media=media_group,
                                 reply_to_message_id=reply_to_id,
                             )
+                            # sendMediaGroup does not accept inline keyboards.
+                            # The companion message keeps the album intact and addresses each video.
+                            if album:
+                                rows = []
+                                for index, (sent, path) in enumerate(zip(album, chunk), 1):
+                                    if sent.video:
+                                        keys = await music_keyboard(
+                                            chat_id, user_id, "video", source_message=sent,
+                                            preview=await prepare_preview(path, work_dir, settings),
+                                            label=f" {fa_digits(str(index))}",
+                                        )
+                                        rows.extend(keys.inline_keyboard)
+                                if rows:
+                                    try:
+                                        await album[-1].reply(
+                                            "🎵 آهنگ و متن آهنگِ ویدیوهای آلبوم",
+                                            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+                                        )
+                                    except Exception as exc:
+                                        log.warning("gallery_music_keyboard_failed", error_type=type(exc).__name__)
                         await asyncio.sleep(0.3)
 
             elif action == "spotify_track":
@@ -540,7 +553,7 @@ async def _perform_download(
                     f"{registry.text('user')} <b>خواننده:</b> {html.quote(str(uploader))}\n\n"
                     f"دانلود شده با @{settings.bot_username} {registry.text('paw')}"
                 )
-                audio_kb = build_audio_actions_kb(registry)
+                audio_kb = await music_keyboard(chat_id, user_id, "audio", title=title, artist=str(uploader), lyrics=lyrics or "")
                 sent_audio = await bot.send_audio(
                     chat_id=chat_id,
                     audio=FSInputFile(downloaded_file),
@@ -548,7 +561,7 @@ async def _perform_download(
                     performer=str(uploader)[:64],
                     caption=caption[:1024],
                     reply_to_message_id=reply_to_id,
-                    reply_markup=audio_kb.as_markup(),
+                    reply_markup=audio_kb,
                 )
 
                 if sent_audio and sent_audio.audio:
@@ -562,18 +575,6 @@ async def _perform_download(
                         file_id=sent_audio.audio.file_id,
                         file_size=sent_audio.audio.file_size or 0,
                     )
-
-                # Send lyrics in follow-up reply message if available
-                if lyrics and sent_audio:
-                    lyrics_msg = build_full_lyrics_message(title, str(uploader), lyrics, registry)
-                    try:
-                        await bot.send_message(
-                            chat_id=chat_id,
-                            text=lyrics_msg,
-                            reply_to_message_id=sent_audio.message_id,
-                        )
-                    except Exception as l_exc:
-                        log.warning("send_lyrics_reply_failed", error=str(l_exc))
 
             elif action in ("pl_zip", "pl_audio_all", "pl_audio_first5", "pl_video_all"):
                 items = list(ctx.get("playlist_items") or [])
@@ -704,6 +705,10 @@ async def _perform_download(
                                         duration=v_dur,
                                         supports_streaming=True,
                                         reply_to_message_id=reply_to_id,
+                                        reply_markup=await music_keyboard(
+                                            chat_id, user_id, "video",
+                                            preview=await prepare_preview(file_path, work_dir, settings),
+                                        ),
                                     )
                                 else:
                                     await bot.send_audio(
@@ -712,6 +717,9 @@ async def _perform_download(
                                         title=it_title[:64],
                                         performer=it_artist[:64],
                                         reply_to_message_id=reply_to_id,
+                                        reply_markup=await music_keyboard(
+                                            chat_id, user_id, "audio", title=it_title, artist=it_artist,
+                                        ),
                                     )
                                 await asyncio.sleep(0.4)
                             except Exception as send_exc:

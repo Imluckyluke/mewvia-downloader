@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 
 log = get_logger(__name__)
 
-_USER_AGENT = "MewviaBot/1.0 (https://t.me/Mewvia_bot)"
+_USER_AGENT = "TelegramDownloader/1.0"
 _TIMEOUT_SECONDS = 4.0
 
 
