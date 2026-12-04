@@ -8,7 +8,7 @@ exec 9>/run/lock/mewvia-downloader-install.lock
 flock -n 9 || { echo 'Another installer session is in progress.' >&2; exit 1; }
 source deploy/configure.sh
 source deploy/manage-native.sh
-management_menu 'Change local Bot API ID and hash'
+management_menu
 [[ $ACTION != 0 ]] || exit 0
 if [[ $ACTION != 1 ]]; then
     manage_native "$ACTION"

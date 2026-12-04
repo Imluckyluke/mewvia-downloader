@@ -1,4 +1,5 @@
 import runpy
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -7,6 +8,16 @@ import pytest
 
 from app.config import Settings
 from app.features import bot_api_settings as panel
+
+
+def test_ssh_credentials_allow_valid_id_and_reject_extra_input():
+    script = Path(__file__).resolve().parents[1] / "deploy/activate-local-api.py"
+    read = runpy.run_path(str(script))["read_ssh_credentials"]
+    fake_hash = "a" * 32
+    assert read(StringIO(f"2040\n{fake_hash}\n")) == (2040, fake_hash)
+    for invalid in (f"2147483648\n{fake_hash}\n", f"2040\n{fake_hash}\nextra", "2040\ninvalid\n"):
+        with pytest.raises(ValueError):
+            read(StringIO(invalid))
 
 
 @pytest.mark.asyncio
@@ -24,7 +35,7 @@ async def test_activation_button_sends_only_one_empty_signal(tmp_path, monkeypat
     assert query.answer.await_args.kwargs["show_alert"]
 
 
-@pytest.mark.parametrize("failure", [None, "cloud", "local"])
+@pytest.mark.parametrize("failure", [None, "cloud", "local", "ssh-input"])
 def test_migration_order_and_no_cloud_rollback_after_logout(tmp_path, failure):
     script = Path(__file__).resolve().parents[1] / "deploy/activate-local-api.py"
     migrate = runpy.run_path(str(script))["migrate"]
@@ -36,9 +47,13 @@ def test_migration_order_and_no_cloud_rollback_after_logout(tmp_path, failure):
     token = "123:" + "a" * 30
     paths["ENV"].write_text(f"BOT_TOKEN={token}\nTELEGRAM_API_URL=\n")
     events = []
+    def staged():
+        assert failure != "ssh-input"
+        return 123, "b" * 32
+
     ctx.update(
         ctl=lambda *args: events.append(args),
-        read_pending=lambda: (123, "b" * 32),
+        read_pending=staged,
         listener_ready=lambda: events.append(("listen",)),
         atomic=lambda path, text, *args: path.write_text(text),
     )
@@ -57,9 +72,12 @@ def test_migration_order_and_no_cloud_rollback_after_logout(tmp_path, failure):
         return True if method == "logOut" else {"id": 123}
 
     ctx["call"] = call
-    if failure:
+    if failure in {"cloud", "local"}:
         with pytest.raises(RuntimeError):
             migrate()
+    elif failure == "ssh-input":
+        migrate((2040, "c" * 32))
+        assert paths["CONFIG"].joinpath("local-api.env").read_text().startswith("TELEGRAM_API_ID=2040\n")
     else:
         migrate()
     assert events[:4] == [("stop", ctx["BOT"]), ("start", ctx["API"]), ("listen",), ("logOut",)]

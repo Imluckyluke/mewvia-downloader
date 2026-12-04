@@ -22,6 +22,7 @@ DROPIN = Path("/etc/systemd/system/mewvia-downloader.service.d/50-local-api.conf
 BOT = "mewvia-downloader.service"
 API = "telegram-bot-api.service"
 LOCAL = "http://127.0.0.2:8081"
+LOCK = "/run/lock/mewvia-downloader-install.lock"
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -79,9 +80,20 @@ def read_pending():
     if not isinstance(obj, dict) or set(obj) != {"api_id", "api_hash"}:
         raise ValueError("Invalid credentials")
     ident, secret = obj["api_id"], obj["api_hash"]
+    return validate_credentials(ident, secret)
+
+
+def validate_credentials(ident, secret):
     if type(ident) is not int or not 0 < ident <= 2147483647 or not isinstance(secret, str) or not re.fullmatch(r"[0-9a-fA-F]{32}", secret):
         raise ValueError("Invalid credentials")
     return ident, secret
+
+
+def read_ssh_credentials(stream):
+    ident, secret = (stream.readline(64).rstrip("\n") for _ in range(2))
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", ident) or stream.read(1):
+        raise ValueError("Invalid credentials")
+    return validate_credentials(int(ident), secret)
 
 
 def listener_ready():
@@ -94,7 +106,7 @@ def listener_ready():
     raise RuntimeError("Bot API listener not ready")
 
 
-def migrate():
+def migrate(credentials=None):
     meta = ENV.lstat()
     if not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0 or meta.st_mode & 0o022:
         raise ValueError("Unsafe environment file")
@@ -105,8 +117,8 @@ def migrate():
         raise ValueError("Unsupported installation")
     marker = STATE / "cloud-logged-out"
     was_cut_over = marker.is_file() or bases == [LOCAL]
-    if not was_cut_over or (DATA / "bot-api-pending.json").exists():
-        ident, secret = read_pending()
+    if credentials is not None or not was_cut_over or (DATA / "bot-api-pending.json").exists():
+        ident, secret = credentials if credentials is not None else read_pending()
         atomic(CONFIG / "local-api.env", f"TELEGRAM_API_ID={ident}\nTELEGRAM_API_HASH={secret}\n")
     status("working")
     stopped = False
@@ -143,7 +155,7 @@ def migrate():
         raise
 
 
-def main(retry=False):
+def main(retry=False, credentials=None):
     request = DATA / "bot-api-activate"
     try:
         request.unlink()
@@ -152,7 +164,7 @@ def main(retry=False):
             return
     try:
         if (STATE / "status").read_text().strip() != "active":
-            migrate()
+            migrate(credentials)
     except Exception as error:
         status("failed")
         print(f"Bot API activation failed ({type(error).__name__}); no secrets logged.")
@@ -160,8 +172,19 @@ def main(retry=False):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] not in ([], ["--retry"]):
+    if sys.argv[1:] == ["--ssh"]:
+        # install.sh already holds this exact lock via inherited fd 9.
+        try:
+            if os.geteuid() != 0 or not os.path.samestat(os.fstat(9), os.stat(LOCK)):
+                raise ValueError("Expected installer lock")
+            fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            credentials = read_ssh_credentials(sys.stdin)
+        except (OSError, ValueError):
+            raise SystemExit("Open option 10 from the SSH installer and enter a valid API ID and Hash.") from None
+        main(retry=True, credentials=credentials)
+    elif sys.argv[1:] in ([], ["--retry"]):
+        with open(LOCK, "a", encoding="ascii") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            main(retry=sys.argv[1:] == ["--retry"])
+    else:
         raise SystemExit(2)
-    with open("/run/lock/mewvia-downloader-install.lock", "a", encoding="ascii") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        main(retry=sys.argv[1:] == ["--retry"])

@@ -20,6 +20,10 @@ manage_native() {
     fi
 
     case $action in
+        10)
+            source deploy/prepare-local-api.sh
+            install_and_activate_local_api "$home"
+            ;;
         2)
             local mirror_to_update=
             if [[ " ${managed[*]} " == *" $mirror "* ]]; then mirror_to_update=$mirror; fi
@@ -60,8 +64,7 @@ manage_native() {
                 return 1
             fi
             local api_id api_hash temp was_running=no
-            ask api_id 'New Telegram API ID from my.telegram.org' '' '^[1-9][0-9]{0,9}$'
-            secret api_hash 'New Telegram API hash (hidden)' '^[0-9A-Fa-f]{32}$'
+            ask_api_credentials api_id api_hash
             temp=$(mktemp "${credentials}.XXXXXX")
             printf 'TELEGRAM_API_ID=%s\nTELEGRAM_API_HASH=%s\n' "$api_id" "$api_hash" > "$temp"
             mv -T -- "$temp" "$credentials"

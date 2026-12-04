@@ -1,11 +1,32 @@
 #!/usr/bin/env bash
-# Shared interactive configuration for the native and Docker installers.
+# Interactive configuration for the native installer.
 
 management_menu() {
-    local api_label=$1
-    printf '\n%s\n' '1) Install' '2) Update' '3) Stop' '4) Restart' '5) Uninstall' \
-        '6) Change bot token' "7) $api_label" '8) Change mirror domain and port' '9) Set file size limits' '0) Exit'
-    ask ACTION 'Choose an option' 0 '^[0-9]$'
+    local heading='' accent='' reset=''
+    if [[ -t 1 && ${TERM:-dumb} != dumb && -z ${NO_COLOR+x} ]]; then
+        heading=$'\e[1;36m' accent=$'\e[1;33m' reset=$'\e[0m'
+    fi
+    printf '\n%s%s%s\n' "$heading" '+------------------------------------------+' \
+        "$reset" "$heading" '|        MEWVIA DOWNLOADER MANAGER         |' "$reset" \
+        "$heading" '+------------------------------------------+' "$reset"
+    printf '\n%s  SERVICE%s\n' "$heading" "$reset"
+    printf '  [%2s]  %s\n' 1 'Install' 2 'Update' 3 'Stop' 4 'Restart' 5 'Uninstall (keep data)'
+    printf '\n%s  CONFIGURATION%s\n' "$heading" "$reset"
+    printf '  [%2s]  %s\n' 6 'Change bot token' 7 'Change local API ID and hash' \
+        8 'Set mirror domain and port' 9 'Set file size limits'
+    printf '%s  [10]  Install and activate local Bot API%s\n\n  [ 0]  Exit\n\n' "$accent" "$reset"
+    ask ACTION 'Select an option [0]' 0 '^([0-9]|10)$'
+}
+
+ask_api_credentials() {
+    local id_var=$1 hash_var=$2 entered_id
+    while true; do
+        ask entered_id 'API ID from my.telegram.org' '' '^[1-9][0-9]{0,9}$'
+        if (( entered_id <= 2147483647 )); then break; fi
+        echo 'API ID must be at most 2147483647.' >&2
+    done
+    printf -v "$id_var" '%s' "$entered_id"
+    secret "$hash_var" 'API hash (hidden)' '^[0-9A-Fa-f]{32}$'
 }
 
 confirm_uninstall() {
@@ -83,8 +104,7 @@ configure() {
             ask credential_path "Root-only credentials file [${LOCAL_API_CREDENTIALS:-}]" "${LOCAL_API_CREDENTIALS:-}" '^/.+$'
             load_local_api_credentials "$credential_path"
         else
-            ask TELEGRAM_API_ID 'Telegram API ID from my.telegram.org' '' '^[1-9][0-9]{0,9}$'
-            secret TELEGRAM_API_HASH 'Telegram API hash (hidden)' '^[0-9A-Fa-f]{32}$'
+            ask_api_credentials TELEGRAM_API_ID TELEGRAM_API_HASH
         fi
     fi
     if [[ $API_MODE != cloud ]]; then
