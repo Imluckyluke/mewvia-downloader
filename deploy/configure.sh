@@ -86,9 +86,24 @@ load_local_api_credentials() {
     }
 }
 
+configure_mirror() {
+    ask MIRROR_ENABLED 'Enable private-chat file mirror? yes/no [no]' no '^(yes|no)$'
+    if [[ $MIRROR_ENABLED == yes ]]; then
+        ask FILE_LINK_BASE_URL 'Public download base URL (HTTPS proxy or direct HTTP URL, no path)' '' '^https?://(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+)(:[0-9]{1,5})?/?$'
+        ask MIRROR_BIND 'Mirror listener: 127.0.0.1 (local proxy) or 0.0.0.0 (public HTTP) [127.0.0.1]' 127.0.0.1 '^(127\.0\.0\.1|0\.0\.0\.0)$'
+        if [[ $MIRROR_BIND == 0.0.0.0 ]]; then
+            echo 'Port 2526 will listen on all IPv4 interfaces. Direct HTTP links are not encrypted.' >&2
+            local confirmed
+            ask confirmed 'Proceed with a public listener? yes/no [no]' no '^(yes|no)$'
+            [[ $confirmed == yes ]] || exit 1
+        fi
+    fi
+}
+
 write_bot_env() {
     printf '%s\n' "BOT_TOKEN=$BOT_TOKEN" "ADMIN_IDS=$ADMIN_IDS" "ALLOWED_USER_IDS=$ALLOWED_USER_IDS" \
         "ALLOW_GROUPS=$ALLOW_GROUPS" "DAILY_QUOTA=$DAILY_QUOTA" "LEECH_BLOCKED_IPS=$LEECH_BLOCKED_IPS" \
         "TELEGRAM_API_URL=$TELEGRAM_API_URL"
     if [[ -n $BOT_API_OWNER_ID ]]; then printf 'BOT_API_OWNER_ID=%s\n' "$BOT_API_OWNER_ID"; fi
+    if [[ ${MIRROR_ENABLED:-no} == yes ]]; then printf 'FILE_LINK_BASE_URL=%s\n' "$FILE_LINK_BASE_URL"; fi
 }

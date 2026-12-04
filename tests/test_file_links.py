@@ -1,14 +1,89 @@
 import os
+import importlib
 import time
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from aiogram.types import Chat, Message
 
 from app.config import Settings
+from app.features import file_links as mirror
 from app.features.file_links import receive_file
 from app.file_links import TTL, create_app, prune
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("chat", "link", "with_mirror", "expected"), [
+    ("private", "https://example.org/video.mp4", True, "offer_link_choice"),
+    ("private", "https://example.org/no-extension", True, "offer_link_choice"),
+    ("private", "https://youtu.be/dQw4w9WgXcQ", True, "_handle_url_input"),
+    ("private", "https://example.org/video.mp4", False, "transfer_file"),
+    ("supergroup", "https://example.org/video.mp4", True, "transfer_file"),
+])
+async def test_link_choice_routing(monkeypatch, chat, link, with_mirror, expected):
+    router = importlib.import_module("app.features.downloader.router")
+    mocks = {name: AsyncMock() for name in ("offer_link_choice", "transfer_file", "_handle_url_input")}
+    for name, mock in mocks.items():
+        monkeypatch.setattr(router, name, mock)
+    settings = Settings(file_link_base_url="https://files.example.org" if with_mirror else "", _env_file=None)
+    await router.auto_detect_url_message(SimpleNamespace(chat=SimpleNamespace(type=chat)), link, None, None, settings)
+    assert {name for name, mock in mocks.items() if mock.await_count} == {expected}
+
+
+@pytest.mark.asyncio
+async def test_mirror_choice_is_private_owner_bound_and_single_use(monkeypatch):
+    chat = Chat(id=34, type="private")
+    panel = Message(message_id=2, date=datetime.now(timezone.utc), chat=chat)
+    original = SimpleNamespace(chat=chat, reply=AsyncMock())
+    monkeypatch.setattr(mirror, "_choices", mirror.OrderedDict())
+    monkeypatch.setattr(Message, "edit_reply_markup", AsyncMock())
+    download = AsyncMock()
+    monkeypatch.setattr(mirror, "mirror_url", download)
+    url = "https://example.org/file.zip"
+    await mirror.offer_link_choice(original, url)
+    markup = original.reply.await_args.kwargs["reply_markup"]
+    query = SimpleNamespace(message=panel, from_user=SimpleNamespace(id=35), answer=AsyncMock(),
+                            data=markup.inline_keyboard[0][1].callback_data)
+    settings = Settings(file_link_base_url="https://files.example.org", _env_file=None)
+    await mirror.choose_link_action(query, None, settings)
+    download.assert_not_awaited()
+    query.from_user.id = 34
+    await mirror.choose_link_action(query, None, settings)
+    await mirror.choose_link_action(query, None, settings)
+    download.assert_awaited_once_with(original, url, settings)
+
+
+@pytest.mark.asyncio
+async def test_mirror_url_publishes_completed_file_with_blocklist(monkeypatch, tmp_path):
+    monkeypatch.setattr(mirror.shutil, "disk_usage", lambda path: SimpleNamespace(free=6_000_000_000))
+    edit = AsyncMock()
+    message = SimpleNamespace(chat=SimpleNamespace(id=10, type="private"),
+                              reply=AsyncMock(return_value=SimpleNamespace(edit_text=edit)))
+
+    async def download(url, stream, root, limit, *, blocked_ips, **kwargs):
+        assert limit == 2_000_000_000 and blocked_ips == ["8.8.8.8"]
+        stream.write(b"zip")
+        return "file.zip", 3
+
+    monkeypatch.setattr(mirror, "download_direct_file", download)
+    settings = Settings(file_link_base_url="https://files.example.org", file_link_dir=tmp_path,
+                        leech_blocked_ips=["8.8.8.8"], _env_file=None)
+    await mirror.mirror_url(message, "https://example.org/file.zip", settings)
+    [published] = tmp_path.iterdir()
+    assert published.read_bytes() == b"zip"
+    assert f"https://files.example.org/f/{published.name}/file.zip" in edit.await_args.args[0]
+
+
+def test_prune_expires_published_token_starting_with_part(tmp_path):
+    published = tmp_path / ("part-" + "A" * 38)
+    published.touch()
+    expired = time.time() - TTL - 1
+    os.utime(published, (expired, expired))
+    prune(tmp_path)
+    assert not published.exists()
 
 
 @pytest.mark.asyncio

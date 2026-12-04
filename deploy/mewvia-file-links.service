@@ -1,0 +1,23 @@
+[Unit]
+Description=Mewvia temporary download links
+After=network.target
+
+[Service]
+User=mewvia-links
+Group=mewvia-links
+WorkingDirectory=/opt/mewvia-downloader
+ExecStart=/opt/mewvia-downloader/.venv/bin/python -m app.file_links
+Environment=FILE_LINK_BIND=127.0.0.1
+Environment=PYTHONDONTWRITEBYTECODE=1
+ReadWritePaths=/var/spool/mewvia-file-links
+InaccessiblePaths=/opt/mewvia-downloader/.env -/etc/mewvia-downloader -/etc/telegram-bot-api -/var/lib/mewvia-downloader -/var/lib/mewvia-tgapi
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+SystemCallFilter=~connect
+SystemCallErrorNumber=EPERM
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+UMask=0077
+Restart=on-failure

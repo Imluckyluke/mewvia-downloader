@@ -19,8 +19,8 @@ STAGING_TIMEOUT = 3900  # Longer than the maximum reception deadline.
 def prune(root: Path) -> None:
     now = time.time()
     for path in root.iterdir():
-        staging = path.name.startswith("part-")
-        if not TOKEN.fullmatch(path.name.removeprefix("part-") if staging else path.name):
+        staging = path.name.startswith("part-") and TOKEN.fullmatch(path.name[5:]) is not None
+        if not staging and not TOKEN.fullmatch(path.name):
             continue
         with suppress(FileNotFoundError):
             info = path.lstat()
@@ -71,4 +71,4 @@ def create_app(root: Path) -> web.Application:
 
 if __name__ == "__main__":
     root = Path(os.environ.get("FILE_LINK_DIR", "/var/spool/mewvia-file-links"))
-    web.run_app(create_app(root), host="0.0.0.0", port=2526, access_log=None)
+    web.run_app(create_app(root), host=os.environ.get("FILE_LINK_BIND", "0.0.0.0"), port=2526, access_log=None)

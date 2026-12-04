@@ -21,6 +21,7 @@ if systemctl cat telegram-bot-api.service >/dev/null 2>&1; then
     EXISTING_LOCAL_API_URL=http://127.0.0.2:8081
 fi
 configure native
+configure_mirror
 if [[ $API_MODE == install ]] && { [[ -e /opt/mewvia-telegram-bot-api ]] || systemctl cat telegram-bot-api.service >/dev/null 2>&1; }; then
     echo 'An existing Bot API was detected; rerun and choose existing.' >&2
     exit 1
@@ -82,6 +83,26 @@ After=telegram-bot-api.service
 [Service]
 SupplementaryGroups=mewvia-tgapi
 EOF
+fi
+if [[ $MIRROR_ENABLED == yes ]]; then
+    getent group mewvia-links >/dev/null || groupadd --system mewvia-links
+    id mewvia-links >/dev/null 2>&1 || useradd --system -g mewvia-links --no-create-home --shell /usr/sbin/nologin mewvia-links
+    spool=/var/spool/mewvia-file-links
+    [[ ! -L $spool ]] || { echo 'Unexpected mirror spool symlink.' >&2; exit 1; }
+    install -d -o root -g mewvia-links -m 2770 "$spool"
+    install -m 0644 deploy/mewvia-file-links.service /etc/systemd/system/
+    install -d -m 0755 /etc/systemd/system/mewvia-downloader.service.d /etc/systemd/system/mewvia-file-links.service.d
+    cat > /etc/systemd/system/mewvia-downloader.service.d/60-mirror.conf <<'EOF'
+[Unit]
+Requires=mewvia-file-links.service
+After=mewvia-file-links.service
+
+[Service]
+SupplementaryGroups=mewvia-links
+ReadWritePaths=/var/spool/mewvia-file-links
+EOF
+    printf '[Service]\nEnvironment=FILE_LINK_BIND=%s\n' "$MIRROR_BIND" > /etc/systemd/system/mewvia-file-links.service.d/60-bind.conf
+    chmod 0644 /etc/systemd/system/mewvia-downloader.service.d/60-mirror.conf /etc/systemd/system/mewvia-file-links.service.d/60-bind.conf
 fi
 unset BOT_TOKEN TELEGRAM_API_HASH
 (cd /opt/mewvia-downloader; .venv/bin/python -c 'from app.config import Settings; Settings()')

@@ -98,9 +98,7 @@ def build_bot(settings: Settings) -> Bot:
         session = AiohttpSession(api=api, timeout=300)
     else:
         session = AiohttpSession(timeout=300)
-    bot = Bot(settings.bot_token, session=session, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    bot.rich_private_chat_id = settings.bot_api_owner_id
-    return bot
+    return Bot(settings.bot_token, session=session, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 
 
 def _home_keyboard(admin: bool, *, bot_api_owner: bool = False) -> InlineKeyboardMarkup:

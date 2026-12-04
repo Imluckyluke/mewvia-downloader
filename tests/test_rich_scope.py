@@ -8,17 +8,17 @@ from aiogram.types import Chat, Message
 from app.bot import build_bot
 from app.config import Settings
 from app.ui.progress import ProgressController
-from app.ui.rich import EditRich, SendRich, edit_rich, send_rich, text_blocks
+from app.ui.rich import edit_rich, send_rich, text_blocks
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("chat_id", "chat_type", "owner", "rich"), [
-    (7, "private", 7, True),
-    (8, "private", 7, False),
-    (-1007, "supergroup", 7, False),
-    (7, "private", None, False),
+@pytest.mark.parametrize(("chat_id", "chat_type", "owner"), [
+    (7, "private", 7),
+    (8, "private", 7),
+    (-1007, "supergroup", 7),
+    (7, "private", None),
 ])
-async def test_only_owner_private_chat_uses_rich_methods(monkeypatch, chat_id, chat_type, owner, rich):
+async def test_all_release_messages_use_standard_methods(monkeypatch, chat_id, chat_type, owner):
     bot = build_bot(Settings(bot_token="123:fake", bot_api_owner_id=owner, _env_file=None))
     invoke = AsyncMock(return_value=True)
     monkeypatch.setattr(type(bot), "__call__", invoke)
@@ -30,5 +30,4 @@ async def test_only_owner_private_chat_uses_rich_methods(monkeypatch, chat_id, c
     controller = ProgressController(bot, chat_id, 1, False, "دانلود")
     await controller.edit_progress_rich(text)
     methods = [call.args[0] for call in invoke.await_args_list]
-    expected = [SendRich, EditRich, EditRich] if rich else [SendMessage, EditMessageText, EditMessageText]
-    assert [type(method) for method in methods] == expected
+    assert [type(method) for method in methods] == [SendMessage, EditMessageText, EditMessageText]

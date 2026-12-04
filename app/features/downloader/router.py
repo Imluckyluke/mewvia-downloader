@@ -42,11 +42,13 @@ from app.core.quota import check_daily_quota
 from app.core.units import fa_digits, human_bytes
 from app.db.repo import ConversionRepo, InstagramCookieRepo
 from app.features.direct_transfer import is_bare_file_url, transfer_file
+from app.features.file_links import offer_link_choice
 from app.features.downloader.action_keyboards import build_photo_actions_kb
 from app.features.downloader.music_buttons import music_keyboard, prepare_preview
 from app.features.registry import Feature, register
 from app.filters import IsAdmin
 from app.media.downloader import (
+    SUPPORTED_PLATFORMS,
     create_token,
     detect_platform,
     download_audio,
@@ -1391,6 +1393,11 @@ async def auto_detect_url_message(
     settings: Settings,
 ) -> None:
     """Automatically handle eligible URLs in private chats and groups."""
+    if (message.chat.type == ChatType.PRIVATE and settings is not None
+            and settings.file_link_base_url
+            and detect_platform(extracted_url)[0] not in SUPPORTED_PLATFORMS):
+        await offer_link_choice(message, extracted_url)
+        return
     if is_bare_file_url(extracted_url):
         await transfer_file(message, extracted_url, bot, settings)
         return
