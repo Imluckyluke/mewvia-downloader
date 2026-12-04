@@ -70,7 +70,7 @@ from app.media.lyrics import (
     fetch_lyrics,
 )
 from app.media.probe import probe
-from app.media.user_transfer import GROUP_LIMIT_TEXT, GroupFileSizeError, check_transfer_size, size_caption, transfer_scope, upload_limit
+from app.media.user_transfer import GroupFileSizeError, check_transfer_size, size_caption, transfer_scope, upload_limit
 from app.middlewares.group_guard import store_panel
 from app.ui.emoji import EmojiRegistry, get_emoji_registry
 from app.ui.kb import KB, inline_button
@@ -887,7 +887,7 @@ async def _perform_download(
 
                 file_size = total_bytes
                 if group_size_blocked:
-                    await _notify_error(status_msg, GROUP_LIMIT_TEXT, bot=bot, chat_id=chat_id, fallback_msg=fallback_msg)
+                    await _notify_error(status_msg, str(GroupFileSizeError()), bot=bot, chat_id=chat_id, fallback_msg=fallback_msg)
                     status_msg = None
                 if status_msg is not None:
                     done_text = (

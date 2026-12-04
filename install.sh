@@ -4,11 +4,20 @@ set -Eeuo pipefail
 umask 077
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 [[ $EUID == 0 && -d /run/systemd/system ]] || { echo 'Run sudo bash install.sh on a systemd host.' >&2; exit 1; }
+exec 9>/run/lock/mewvia-downloader-install.lock
+flock -n 9 || { echo 'Another installer session is in progress.' >&2; exit 1; }
+source deploy/configure.sh
+source deploy/manage-native.sh
+management_menu 'Change local Bot API ID and hash'
+[[ $ACTION != 0 ]] || exit 0
+if [[ $ACTION != 1 ]]; then
+    manage_native "$ACTION"
+    exit 0
+fi
 [[ ! -e /opt/mewvia-downloader && ! -e /etc/mewvia-downloader && ! -e /etc/systemd/system/mewvia-downloader.service ]] || {
     echo 'Existing installation detected; refusing to overwrite it.' >&2; exit 1;
 }
 command -v apt-get >/dev/null || { echo 'An apt-based Linux host is required.' >&2; exit 1; }
-source deploy/configure.sh
 LOCAL_API_CREDENTIALS=
 EXISTING_LOCAL_API_URL=
 if [[ -f /etc/telegram-bot-api/credentials && ! -L /etc/telegram-bot-api/credentials \
@@ -22,6 +31,11 @@ if systemctl cat telegram-bot-api.service >/dev/null 2>&1; then
 fi
 configure native
 configure_mirror
+if [[ $MIRROR_ENABLED == yes ]] && { systemctl cat mewvia-file-links.service >/dev/null 2>&1 ||
+    [[ -e /etc/systemd/system/mewvia-file-links.service.d ]]; }; then
+    echo 'An existing mirror service was detected; refusing to overwrite it.' >&2
+    exit 1
+fi
 if [[ $API_MODE == install ]] && { [[ -e /opt/mewvia-telegram-bot-api ]] || systemctl cat telegram-bot-api.service >/dev/null 2>&1; }; then
     echo 'An existing Bot API was detected; rerun and choose existing.' >&2
     exit 1
@@ -102,6 +116,7 @@ SupplementaryGroups=mewvia-links
 ReadWritePaths=/var/spool/mewvia-file-links
 EOF
     printf '[Service]\nEnvironment=FILE_LINK_BIND=%s\n' "$MIRROR_BIND" > /etc/systemd/system/mewvia-file-links.service.d/60-bind.conf
+    write_mirror_port /etc/systemd/system/mewvia-file-links.service.d "$MIRROR_PORT"
     chmod 0644 /etc/systemd/system/mewvia-downloader.service.d/60-mirror.conf /etc/systemd/system/mewvia-file-links.service.d/60-bind.conf
 fi
 unset BOT_TOKEN TELEGRAM_API_HASH

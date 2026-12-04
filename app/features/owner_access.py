@@ -6,14 +6,16 @@ import re
 from aiogram import F, Router, html
 from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, ChatMemberUpdated, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy import select
 
 from app.config import Settings
-from app.core.units import fa_digits
+from app.core.units import fa_digits, fa_to_en_digits, human_bytes
 from app.db import access
 from app.features.bot_api_settings import BotAPIOwner
+from app.media.user_transfer import upload_limit
+from app.runtime_settings import LIMITS, save_runtime_settings
 from app.ui.rich import edit_rich, send_rich, text_blocks
 
 router = Router(name="owner_access")
@@ -24,6 +26,61 @@ PAGE = 8
 
 def button(text: str, data: str) -> InlineKeyboardButton:
     return InlineKeyboardButton(text=text, callback_data=data)
+
+
+def settings_panel(settings: Settings):
+    mirror = html.quote(settings.file_link_base_url) if settings.file_link_base_url else "غیرفعال"
+    return (
+        "<b>⚙️ تنظیمات مالک</b>\n\n"
+        f"سقف ارسال پی‌وی: <b>{human_bytes(upload_limit(settings, 1))}</b>\n"
+        f"سقف ارسال گروه: <b>{human_bytes(upload_limit(settings, -1))}</b>\n"
+        f"سقف میرور لینک: <b>{human_bytes(settings.mirror_limit)}</b>\n"
+        f"سقف میرور فایل تلگرام: <b>{human_bytes(min(settings.mirror_limit, settings.download_limit))}</b>\n"
+        f"نشانی میرور: {mirror}\n\n"
+        "برای تغییر سقف، دستور زیر رو با مقدار دلخواه بفرست (واحد MB؛ صفر = پیش‌فرض):\n"
+        "<code>/limits 1000 40 1000</code> · به‌ترتیب پی‌وی، گروه، میرور\n"
+        "برای تغییر نشانی میرورِ فعال:\n<code>/mirrorurl https://files.example.com</code>\n\n"
+        "نصب، به‌روزرسانی، توقف سرویس، حذف، توکن و پورت محلی از منوی نصاب روی سرور مدیریت می‌شن.",
+        InlineKeyboardMarkup(inline_keyboard=[
+            [button("آمار و دسترسی", "access:home"), button("تنظیم Bot API", "bot_api:open")],
+            [button("‹ منو", "menu:home")],
+        ]),
+    )
+
+
+@router.callback_query(F.data == "access:settings")
+async def show_settings(query: CallbackQuery, settings: Settings) -> None:
+    await query.answer()
+    if isinstance(query.message, Message):
+        text, kb = settings_panel(settings)
+        await query.message.edit_text(text, reply_markup=kb)
+
+
+@router.message(Command("limits", "mirrorurl"))
+async def change_settings(message: Message, command: CommandObject, settings: Settings) -> None:
+    args = (command.args or "").strip()
+    if not args:
+        text, kb = settings_panel(settings)
+        await message.answer(text, reply_markup=kb)
+        return
+    try:
+        if command.command == "limits":
+            fields = fa_to_en_digits(args).split()
+            if len(fields) != 3 or any(not re.fullmatch(r"[0-9]{1,4}", n) for n in fields):
+                raise ValueError
+            save_runtime_settings(settings, **{key: int(n) for (key, _), n in zip(LIMITS.values(), fields, strict=True)})
+        else:
+            save_runtime_settings(settings, file_link_base_url=args)
+    except ValueError:
+        error = ("سقف‌ها باید به‌ترتیب پی‌وی ۰ تا ۲۰۰۰، گروه ۰ تا ۵۲ و میرور ۰ تا ۲۰۰۰ MB باشن."
+                 if command.command == "limits" else "میرور باید فعال باشه و نشانی HTTP(S) بدون مسیر یا اطلاعات ورود باشه.")
+        await message.answer(error)
+        return
+    except OSError:
+        await message.answer("تنظیمات ذخیره نشد. دسترسی پوشهٔ داده روی سرور رو بررسی کن.")
+        return
+    text, kb = settings_panel(settings)
+    await message.answer(f"✅ ذخیره شد.\n\n{text}", reply_markup=kb)
 
 
 def rich_table(headers, entries):
@@ -51,6 +108,7 @@ async def screen(session, settings: Settings, kind: str = "home", page: int = 0,
                 rows.append([button(f"{'🟢 فعال‌کردن' if off else '🔴 غیرفعال‌کردن'} همهٔ {label}",
                                     f"access:set:{key}:0:{int(not off)}:0")])
         rows.extend([[button("👥 گروه‌ها", "access:list:group:0"), button("👤 کاربران", "access:list:user:0")],
+                     [button("⚙️ تنظیمات مالک", "access:settings")],
                      [button("تازه‌سازی", "access:home"), button("‹ منو", "menu:home")]])
     else:
         table = access.groups if kind == "group" else access.users

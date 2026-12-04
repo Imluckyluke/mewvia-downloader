@@ -17,6 +17,7 @@ from app.core.logging import get_logger, setup_logging
 from app.core.temp_cleanup import download_workspace
 from app.db.base import Base
 from app.db.session import dispose_engine, get_sessionmaker, init_engine
+from app.runtime_settings import load_runtime_settings
 
 
 async def main() -> None:
@@ -42,6 +43,7 @@ async def main() -> None:
     try:
         settings.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         removed = workspace.enter_context(download_workspace(settings.tmp_dir))
+        load_runtime_settings(settings)
         log.info("download_workspace_cleanup", abandoned_directories_removed=removed)
         settings.cookie_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         if settings.redis_url:

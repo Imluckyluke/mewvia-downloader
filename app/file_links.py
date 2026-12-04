@@ -71,4 +71,5 @@ def create_app(root: Path) -> web.Application:
 
 if __name__ == "__main__":
     root = Path(os.environ.get("FILE_LINK_DIR", "/var/spool/mewvia-file-links"))
-    web.run_app(create_app(root), host=os.environ.get("FILE_LINK_BIND", "0.0.0.0"), port=2526, access_log=None)
+    web.run_app(create_app(root), host=os.environ.get("FILE_LINK_BIND", "0.0.0.0"),
+                port=int(os.environ.get("FILE_LINK_PORT", "2526")), access_log=None)

@@ -1,6 +1,34 @@
 #!/usr/bin/env bash
 # Shared interactive configuration for the native and Docker installers.
 
+management_menu() {
+    local api_label=$1
+    printf '\n%s\n' '1) Install' '2) Update' '3) Stop' '4) Restart' '5) Uninstall' \
+        '6) Change bot token' "7) $api_label" '8) Change mirror domain and port' '9) Set file size limits' '0) Exit'
+    ask ACTION 'Choose an option' 0 '^[0-9]$'
+}
+
+confirm_uninstall() {
+    local answer
+    ask answer 'Remove the installation but keep its data and credentials? yes/no [no]' no '^(yes|no)$'
+    [[ $answer == yes ]]
+}
+
+# Never source .env files or pass secret values in an external command's arguments.
+replace_env_setting() (
+    local path=$1 key=$2 value=$3 temp line
+    [[ -f $path && ! -L $path ]] || { echo 'Expected an existing regular configuration file.' >&2; exit 1; }
+    temp=$(mktemp "${path}.XXXXXX")
+    trap 'rm -f -- "$temp"' EXIT
+    while IFS= read -r line || [[ -n $line ]]; do
+        if [[ ! $line =~ ^[[:space:]]*(export[[:space:]]+)?$key[[:space:]]*= ]]; then printf '%s\n' "$line"; fi
+    done < "$path" > "$temp"
+    printf '%s=%s\n' "$key" "$value" >> "$temp"
+    if [[ $EUID == 0 ]]; then chown --reference="$path" -- "$temp"; fi
+    chmod --reference="$path" -- "$temp"
+    mv -T -- "$temp" "$path"
+)
+
 ask() {
     local variable=$1 label=$2 default=$3 pattern=$4 value
     while true; do
@@ -89,15 +117,40 @@ load_local_api_credentials() {
 configure_mirror() {
     ask MIRROR_ENABLED 'Enable private-chat file mirror? yes/no [no]' no '^(yes|no)$'
     if [[ $MIRROR_ENABLED == yes ]]; then
-        ask FILE_LINK_BASE_URL 'Public download base URL (HTTPS proxy or direct HTTP URL, no path)' '' '^https?://(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+)(:[0-9]{1,5})?/?$'
+        configure_mirror_address
         ask MIRROR_BIND 'Mirror listener: 127.0.0.1 (local proxy) or 0.0.0.0 (public HTTP) [127.0.0.1]' 127.0.0.1 '^(127\.0\.0\.1|0\.0\.0\.0)$'
         if [[ $MIRROR_BIND == 0.0.0.0 ]]; then
-            echo 'Port 2526 will listen on all IPv4 interfaces. Direct HTTP links are not encrypted.' >&2
+            echo "Port $MIRROR_PORT will listen on all IPv4 interfaces. Direct HTTP links are not encrypted." >&2
             local confirmed
             ask confirmed 'Proceed with a public listener? yes/no [no]' no '^(yes|no)$'
             [[ $confirmed == yes ]] || exit 1
         fi
     fi
+}
+
+configure_mirror_address() {
+    local public_port
+    while true; do
+        ask FILE_LINK_BASE_URL 'Public download base URL (e.g. https://files.example.com, no path)' '' '^https?://(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+)(:[0-9]{1,5})?/?$'
+        if [[ ! $FILE_LINK_BASE_URL =~ :([0-9]{1,5})/?$ ]]; then break; fi
+        public_port=${BASH_REMATCH[1]}
+        if (( 10#$public_port >= 1 && 10#$public_port <= 65535 )); then break; fi
+        echo 'Public URL port must be between 1 and 65535.' >&2
+    done
+    while true; do
+        ask MIRROR_PORT 'Local mirror listener port [2526]' 2526 '^[1-9][0-9]{3,4}$'
+        if (( MIRROR_PORT >= 1024 && MIRROR_PORT <= 65535 )); then break; fi
+        echo 'Listener port must be between 1024 and 65535.' >&2
+    done
+}
+
+ask_size_limit() {
+    local dest=$1 label=$2 ceiling=$3 entered
+    while true; do
+        ask entered "$label (MB; 0 = default, max $ceiling)" 0 '^(0|[1-9][0-9]{0,3})$'
+        if (( entered <= ceiling )); then printf -v "$dest" '%s' "$entered"; return; fi
+        echo "Enter a number from 0 to $ceiling." >&2
+    done
 }
 
 write_bot_env() {

@@ -106,7 +106,7 @@ async def receive_file(message: Message, bot: Bot, settings: Settings) -> None:
     attachment = message.document or message.video
     if attachment is None:
         return
-    limit = min(_FILE_LIMIT, settings.download_limit)
+    limit = min(settings.mirror_limit, settings.download_limit)
     size = attachment.file_size
     if not size or size <= 0:
         await message.reply("⚠️ تلگرام حجم معتبر فایل رو اعلام نکرد؛ فایل رو دوباره بفرست.")
@@ -134,15 +134,17 @@ async def mirror_url(message: Message, url: str, settings: Settings) -> None:
     if not settings.file_link_base_url or message.chat.type != ChatType.PRIVATE:
         return
 
+    limit = settings.mirror_limit
+
     async def fetch(stream, status):
         async with TransferProgress(status, "⬇️ دانلود برای میرور") as progress:
             return await download_direct_file(
-                url, stream, settings.file_link_dir, _FILE_LIMIT,
+                url, stream, settings.file_link_dir, limit,
                 blocked_ips=settings.leech_blocked_ips, timeout=settings.direct_download_timeout,
                 progress=progress.update,
             )
 
-    await _publish(message, settings, _FILE_LIMIT, settings.direct_download_timeout, fetch, remote=True)
+    await _publish(message, settings, limit, settings.direct_download_timeout, fetch, remote=True)
 
 
 async def _publish(message, settings: Settings, reservation: int, timeout: int, fetch, *, remote: bool) -> None:

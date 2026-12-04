@@ -18,7 +18,10 @@ GROUP_LIMIT_TEXT = "⚠️ این فایل بیشتر از ۵۰ مگابایته
 
 class GroupFileSizeError(ConversionError):
     def __init__(self) -> None:
-        super().__init__(GROUP_LIMIT_TEXT)
+        job = _current.get()
+        limit = job.group_limit if job is not None else SMALL_FILE_LIMIT
+        super().__init__(GROUP_LIMIT_TEXT if limit == SMALL_FILE_LIMIT else
+                         f"⚠️ حجم فایل بیشتر از سقف گروه ({limit // 1_000_000} MB) است. لینک رو در پی‌وی بفرست.")
 
 
 def group_size_limited() -> bool:
@@ -32,6 +35,7 @@ _heavy: dict[int, 'Transfer'] = {}
 class Transfer:
     user_id: int
     group: bool
+    group_limit: int = SMALL_FILE_LIMIT
     closed: bool = False
 
 
@@ -40,7 +44,7 @@ _current: ContextVar[Transfer | None] = ContextVar("media_transfer", default=Non
 
 def check_transfer_size(size: int) -> None:
     job = _current.get()
-    if job is None or size <= SMALL_FILE_LIMIT:
+    if job is None or size <= (job.group_limit if job.group else SMALL_FILE_LIMIT):
         return
     if job.group:
         raise GroupFileSizeError()
@@ -52,7 +56,10 @@ def check_transfer_size(size: int) -> None:
 
 
 def upload_limit(settings, chat_id: int) -> int:
-    return min(settings.upload_limit, SMALL_FILE_LIMIT) if chat_id < 0 else settings.upload_limit
+    if chat_id < 0:
+        group_limit = settings.max_group_mb * 1_000_000 if settings.max_group_mb else SMALL_FILE_LIMIT
+        return min(settings.api_upload_limit, group_limit)
+    return settings.upload_limit
 
 
 def size_caption(size: int) -> str:
@@ -67,7 +74,9 @@ def transfer_scope(handler):
             return await handler(*args, **kwargs)
         message = event.message if isinstance(event, CallbackQuery) else event
         group = getattr(getattr(message, "chat", None), "type", None) in (ChatType.GROUP, ChatType.SUPERGROUP)
-        job = Transfer(event.from_user.id, group)
+        settings = kwargs.get("settings") or (args[-1] if args and hasattr(args[-1], "max_group_mb") else None)
+        limit = upload_limit(settings, -1) if group and settings is not None else SMALL_FILE_LIMIT
+        job = Transfer(event.from_user.id, group, group_limit=limit)
         token = _current.set(job)
         try:
             return await handler(*args, **kwargs)

@@ -45,6 +45,9 @@ class Settings(BaseSettings):
     direct_upload_timeout: int = Field(default=TRANSFER_TIMEOUT_LIMIT, ge=60, le=86_400)
     file_link_base_url: str = ""
     file_link_dir: Path = Path("/var/spool/mewvia-file-links")
+    max_private_mb: int = Field(default=0, ge=0, le=2000)
+    max_group_mb: int = Field(default=0, ge=0, le=52)
+    max_mirror_mb: int = Field(default=0, ge=0, le=2000)
     premium_emoji_enabled: bool = False
 
     @field_validator("media_download_timeout", "direct_download_timeout", "direct_upload_timeout")
@@ -86,8 +89,17 @@ class Settings(BaseSettings):
         return LOCAL_API_FILE_LIMIT if self.uses_local_api else PUBLIC_API_DOWNLOAD_LIMIT
 
     @property
-    def upload_limit(self) -> int:
+    def api_upload_limit(self) -> int:
         return LOCAL_API_FILE_LIMIT if self.uses_local_api else PUBLIC_API_UPLOAD_LIMIT
+
+    @property
+    def upload_limit(self) -> int:
+        ceiling = self.api_upload_limit
+        return min(ceiling, self.max_private_mb * 1_000_000) if self.max_private_mb else ceiling
+
+    @property
+    def mirror_limit(self) -> int:
+        return (self.max_mirror_mb or 2000) * 1_000_000
 
     def is_admin(self, user_id: int | None) -> bool:
         return user_id is not None and user_id in self.admin_ids

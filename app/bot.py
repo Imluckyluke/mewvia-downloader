@@ -111,6 +111,7 @@ def _home_keyboard(admin: bool, *, bot_api_owner: bool = False) -> InlineKeyboar
     if admin:
         rows.append([InlineKeyboardButton(text="مدیریت کوکی اینستاگرام", callback_data="igc:list")])
     if bot_api_owner:
+        rows.append([InlineKeyboardButton(text="⚙️ تنظیمات مالک", callback_data="access:settings")])
         rows.append([InlineKeyboardButton(text="📊 آمار و دسترسی", callback_data="access:home")])
         rows.append([InlineKeyboardButton(text="⚙️ تنظیم Bot API", callback_data="bot_api:open")])
     return InlineKeyboardMarkup(inline_keyboard=rows)

@@ -185,7 +185,7 @@ async def direct_transfer(message: Message, command: CommandObject, bot: Bot, se
 @transfer_scope
 async def transfer_file(message: Message, url: str, bot: Bot, settings: Settings) -> None:
     limit = upload_limit(settings, message.chat.id)
-    current_limit = "۲۰۰۰ مگابایت" if limit > 50 * 1024 * 1024 else "۵۰ مگابایت"
+    current_limit = human_bytes(limit)
     if not url or any(ch.isspace() for ch in url):
         await message.reply(f"یک لینک مستقیم بفرست:\n<code>/Dme https://example.com/file.zip</code>\nسقف فعلی: {current_limit}.")
         return
