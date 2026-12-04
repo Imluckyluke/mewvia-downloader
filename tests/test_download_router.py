@@ -185,7 +185,7 @@ async def test_execute_download_rejects_foreign_callback(monkeypatch) -> None:
         query, callback, bot=AsyncMock(), session=AsyncMock(), settings=SimpleNamespace()
     )
 
-    query.answer.assert_awaited_once_with("این دکمه برای درخواست شما ثبت نشده است.", show_alert=True)
+    query.answer.assert_awaited_once_with("این دکمه فقط برای کسیه که لینک رو فرستاده.", show_alert=True)
     perform.assert_not_awaited()
     quota.assert_not_awaited()
 
@@ -206,7 +206,7 @@ async def test_cancel_download_rejects_foreign_callback(monkeypatch) -> None:
 
     await r.cancel_download(query, SimpleNamespace(token="a1b2c3d4"))
 
-    query.answer.assert_awaited_once_with("این دکمه برای درخواست شما ثبت نشده است.", show_alert=True)
+    query.answer.assert_awaited_once_with("این دکمه فقط برای کسیه که لینک رو فرستاده.", show_alert=True)
     edit_status.assert_not_awaited()
 
 

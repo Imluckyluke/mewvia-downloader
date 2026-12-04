@@ -8,7 +8,7 @@ import re
 import shutil
 import socket
 import unicodedata
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from pathlib import Path
 from typing import BinaryIO
 
@@ -105,6 +105,7 @@ def _filename(url: URL, headers: Mapping[str, str]) -> str:
 async def _save_response(
     response: aiohttp.ClientResponse, target: BinaryIO, directory: Path, limit: int,
     progress: Callable[[int, int | None], None] | None = None,
+    admit: Callable[[int], Awaitable[None]] | None = None,
 ) -> int:
     length = response.content_length
     if progress:
@@ -117,6 +118,8 @@ async def _save_response(
         raise DirectFileError("سرور لینک فایل را با قالب انتقال پشتیبانی‌نشده فرستاد.")
     if shutil.disk_usage(directory).free < DISK_RESERVE + (length if length is not None else limit):
         raise DirectFileError("فضای موقت سرور برای این فایل کافی نیست.")
+    if admit is not None and length is not None:
+        await admit(length)
 
     written = 0
     next_check = 0
@@ -126,6 +129,8 @@ async def _save_response(
             progress(written, length)
         if written > limit:
             raise DirectFileError("حجم فایل بیشتر از سقف فعلی ربات است.")
+        if admit is not None and length is None:
+            await admit(written)
         if written > next_check:
             if shutil.disk_usage(directory).free < DISK_RESERVE + len(chunk):
                 raise DirectFileError("فضای موقت سرور برای ادامهٔ دانلود کافی نیست.")
@@ -142,6 +147,7 @@ async def download_direct_file(
     url: str, target: BinaryIO, directory: Path, limit: int, *,
     blocked_ips: Collection[str] = (), timeout: float = 1200,
     progress: Callable[[int, int | None], None] | None = None,
+    admit: Callable[[int], Awaitable[None]] | None = None,
 ) -> tuple[str, int]:
     current = _public_url(url, blocked_ips)
     connector = aiohttp.TCPConnector(resolver=PublicResolver(blocked_ips), use_dns_cache=False)
@@ -162,6 +168,6 @@ async def download_direct_file(
                         continue
                     if response.status != 200:
                         raise DirectFileError(f"سرور دانلود فایل را برنگرداند (HTTP {response.status}).")
-                    size = await _save_response(response, target, directory, limit, progress)
+                    size = await _save_response(response, target, directory, limit, progress, admit)
                     return _filename(current, response.headers), size
     raise DirectFileError("فایل از این لینک دریافت نشد.")

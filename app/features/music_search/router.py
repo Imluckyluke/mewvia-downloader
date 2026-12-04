@@ -162,7 +162,7 @@ def _render_search_text(
     if not tracks:
         lines.append(
             f"{registry.text('warning')} "
-            "<i>هیچ نتیجه‌ای در این پلتفرم یافت نشد. می‌توانید منبع را عوض کنید.</i>"
+            "<i>اینجا چیزی پیدا نکردم. یه منبع دیگه رو امتحان کن.</i>"
         )
     else:
         for idx, tr in enumerate(tracks[:5], 1):
@@ -197,10 +197,10 @@ async def cmd_music_search(message: Message, command: CommandObject, state: FSMC
             # Avoid setting FSM state in group chatter!
             await message.reply(
                 f"{registry.text('search')} <b>جستجوی موزیک در گروه</b>\n\n"
-                "لطفاً نام آهنگ یا خواننده را همراه دستور بفرستید:\n"
+                "اسم آهنگ یا خواننده رو کنار دستور بنویس:\n"
                 "• <code>/music Dariush Eghbali</code>\n"
                 "• <code>/music هایده سوغاتی</code>\n\n"
-                "یا روی پیام آهنگ <b>ریپلای</b> کرده و دستور <code>/music</code> را بفرستید. 🐾"
+                "یا روی پیام آهنگ <b>ریپلای</b> کن و <code>/music</code> رو بفرست. 🐾"
             )
             return
 
@@ -232,7 +232,7 @@ async def cmd_music_search(message: Message, command: CommandObject, state: FSMC
 async def prompt_music_search(query: CallbackQuery, state: FSMContext) -> None:
     if query.message and query.message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
         await query.answer(
-            "برای جستجوی جدید در گروه، دستور زیر را بفرستید:\n/music <نام آهنگ>",
+            "برای جست‌وجوی دوباره توی گروه، این‌طوری بفرست:\n/music <نام آهنگ>",
             show_alert=True,
         )
         return
@@ -269,7 +269,7 @@ async def process_search_query_input(message: Message, state: FSMContext) -> Non
         # Let command handlers take over cleanly (e.g. /cancel, /start, /help)
         return
     if not query:
-        await message.reply("لطفاً یک عنوان معتبر بفرستید.")
+        await message.reply("اسم آهنگ یا خواننده رو بفرست.")
         return
     await state.clear()
     await _execute_search(message, query, platform="spotify", state=state)
@@ -320,7 +320,7 @@ async def _execute_search(
     card_text = _render_search_text(query_str, active_platform, tracks, registry)
     if failed_sources and not tracks:
         sources = " و ".join(failed_sources)
-        card_text = (f"⚠️ جستجو در {sources} ناموفق بود؛ کمی بعد دوباره امتحان کن."
+        card_text = (f"⚠️ نتونستم توی {sources} جست‌وجو کنم. یه کم بعد دوباره امتحان کن."
                      + ("\nدر منبع دیگر نتیجه‌ای پیدا نشد." if len(failed_sources) == 1 else ""))
 
     res_msg: Message | None = None
@@ -372,7 +372,7 @@ async def switch_music_platform(query: CallbackQuery, callback_data: MusicSearch
             tracks = await search(query_str, limit=5, strict=True)
         except Exception as exc:
             log.warning("music_search_platform_failed", platform=target_platform, error_type=type(exc).__name__)
-            await query.message.reply("⚠️ جستجو در این منبع ناموفق بود؛ کمی بعد دوباره امتحان کن.")
+            await query.message.reply("⚠️ نتونستم توی این منبع جست‌وجو کنم. یه کم بعد دوباره امتحان کن.")
             return
 
         session_data[cached_key] = [t_item.to_dict() for t_item in tracks]

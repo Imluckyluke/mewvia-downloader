@@ -37,7 +37,7 @@ from app.config import get_settings
 from app.core.errors import ConversionError
 from app.core.logging import get_logger
 from app.core.units import human_duration
-from app.media.user_transfer import GroupFileSizeError, check_transfer_size, group_size_limited
+from app.media.user_transfer import GroupFileSizeError, admit_transfer_from_worker, group_size_limited
 from app.ui.transfer_progress import report_download
 
 log = get_logger(__name__)
@@ -120,6 +120,7 @@ class DownloadInfo:
     is_playlist: bool = False
     playlist_count: int = 0
     playlist_items: tuple[dict[str, Any], ...] = ()
+    video_qualities: tuple[tuple[int, int | None], ...] = ()
 
 
 SUPPORTED_PLATFORMS: frozenset[str] = frozenset(
@@ -386,7 +387,7 @@ def _build_ytdlp_opts(
         def size_hook(state: dict[str, Any]) -> None:
             size = state.get("total_bytes") or state.get("downloaded_bytes")
             if isinstance(size, int):
-                check_transfer_size(size)
+                admit_transfer_from_worker(size)
             done, total = state.get("downloaded_bytes"), state.get("total_bytes")
             if isinstance(done, int) and done >= 0:
                 report_download(done, total if isinstance(total, int) and total >= max(1, done) else None)
@@ -538,7 +539,7 @@ def _download_spotify_track_sync(
             log.warning("spotify_title_fallback_failed", title=title, error=str(t_exc)[:150])
 
     if not mp3_file or not mp3_file.is_file():
-        raise ConversionError(f"امکان دانلود قطعه «{title}» از ساندکلاد یا یوتیوب وجود نداشت.")
+        raise ConversionError(f"نتونستم «{title}» رو از ساندکلاد یا یوتیوب دانلود کنم.")
 
     # Embed original Spotify cover and ID3 tags using Mutagen
     try:
@@ -733,25 +734,24 @@ def _probe_info_sync(url: str, cookie_file: str | None = None) -> DownloadInfo:
             ):
                 if platform_key == "tiktok":
                     raise ConversionError(
-                        "⚠️ این پست در تیک‌تاک دارای محتوای حساس یا محدودیت سنی (۱۸+) است "
-                        "و نیاز به ورود به حساب دارد."
+                        "⚠️ تیک‌تاک برای دیدن این پست ورود به حساب می‌خواد؛ شاید محدودیت سنی داشته باشه."
                     )
                 raise ConversionError(
-                    f"⚠️ مشاهده این محتوا در {platform_name} نیاز به ورود به حساب کاربری دارد."
+                    f"⚠️ برای دیدن این محتوا باید وارد حساب {platform_name} بشی."
                 )
             if "sign in to confirm" in err_lower or "bot" in err_lower:
                 raise ConversionError(
-                    "⚠️ یوتیوب برای مشاهده این ویدیو درخواست تأیید هویت (Bot Verification) داده است."
+                    "⚠️ یوتیوب برای دیدن این ویدیو تأیید می‌خواد و فعلاً نمی‌تونم دانلودش کنم."
                 )
             if "private" in err_lower:
-                raise ConversionError("🔒 این ویدیو خصوصی (Private) است.")
+                raise ConversionError("🔒 این ویدیو خصوصیه.")
             if "unavailable" in err_lower or "deleted" in err_lower or "removed" in err_lower:
-                raise ConversionError("❌ این ویدیو در دسترس نیست یا حذف شده است.")
+                raise ConversionError("❌ این ویدیو در دسترس نیست؛ شاید پاک شده باشه.")
             if "blocked from accessing" in err_lower or "ip address is blocked" in err_lower:
                 raise ConversionError(
-                    f"🚫 دسترسی موقت به این محتوا از سوی {platform_name} مسدود شده است."
+                    f"🚫 {platform_name} فعلاً دسترسی به این محتوا رو بسته."
                 )
-        raise ConversionError(f"امکان استخراج اطلاعات از این لینک {platform_name} وجود ندارد.")
+        raise ConversionError(f"نتونستم اطلاعات این لینک {platform_name} رو بگیرم.")
 
     info = info or {}
     raw_desc = (info.get("description") or "").strip()
@@ -830,6 +830,19 @@ def _probe_info_sync(url: str, cookie_file: str | None = None) -> DownloadInfo:
         if not has_video and not is_audio_only:
             is_gallery = True
 
+    qualities = ()
+    if platform_key == "youtube" and not is_pl and has_video:
+        with _make_ydl({"quiet": True}) as ydl:
+            estimates = []
+            for height in (2160, 1440, 1080, 720, 480, 360, 240, 144):
+                selector = ydl.build_format_selector(_video_format(height))
+                result = next(iter(selector({"formats": formats, "has_merged_format": False,
+                                             "incomplete_formats": False})), None)
+                if result and result.get("height") == height:
+                    sizes = [f.get("filesize") or f.get("filesize_approx")
+                             for f in result.get("requested_formats", [result])]
+                    estimates.append((height, sum(sizes) if sizes and all(sizes) else None))
+            qualities = tuple(estimates)
     return DownloadInfo(
         url=url,
         platform_key=platform_key,
@@ -846,6 +859,7 @@ def _probe_info_sync(url: str, cookie_file: str | None = None) -> DownloadInfo:
         is_playlist=is_pl,
         playlist_count=len(pl_items) if is_pl else 0,
         playlist_items=tuple(pl_items),
+        video_qualities=qualities,
     )
 
 
@@ -979,28 +993,54 @@ def _ensure_ios_compatibility_sync(video_path: Path, work_dir: Path) -> Path:
     return video_path
 
 
+def _select_video_to_fit(ydl, ctx: dict, max_bytes: int):
+    """Prefer the highest candidate whose video and audio fit together."""
+    fallback = None
+    for height in (2160, 1440, 1080, 720, 480, 360, 240, 144):
+        selector = ydl.build_format_selector(
+            f"bv[height<={height}]+ba[ext=m4a]/bv[height<={height}]+ba/b[height<={height}]"
+        )
+        for candidate in selector(ctx):
+            streams = candidate.get("requested_formats") or [candidate]
+            sizes = [f.get("filesize") or f.get("filesize_approx") for f in streams]
+            known_total = sum(size or 0 for size in sizes)
+            if known_total > max_bytes:
+                continue
+            if all(sizes):
+                yield candidate
+                return
+            # If nothing has a reliable size, try at most 360p under the download cap.
+            if height <= 360 and fallback is None:
+                fallback = candidate
+    if fallback is not None:
+        yield fallback
+        return
+    if group_size_limited():
+        raise GroupFileSizeError()
+    raise ConversionError("کیفیتی پیدا نکردم که توی سقف حجم جا بشه. کیفیت پایین‌تر یا فایل صوتی رو امتحان کن.")
+
+
+def _video_format(height: int) -> str:
+    cap = f"[height<={height}]"
+    return (f"bv{cap}[vcodec^=avc]+ba[ext=m4a]/bv{cap}[vcodec^=h264]+ba[ext=m4a]/"
+            f"b{cap}[vcodec^=avc]/b{cap}[vcodec^=h264]/b{cap}[format_id!*=dash]/"
+            f"bv{cap}[ext=mp4]+ba[ext=m4a]/b{cap}[ext=mp4]/bv{cap}+ba/b{cap}")
+
+
 def _download_video_sync(
     url: str,
     work_dir: Path,
     max_height: int | None = None,
     max_bytes: int | None = None,
     cookie_file: str | None = None,
+    fit_size: bool = False,
 ) -> Path:
     if "instagram.com" in url:
         url = clean_instagram_url(url)
     outtmpl = str(work_dir / "media.%(ext)s")
 
     if max_height:
-        format_str = (
-            f"bestvideo[height<={max_height}][vcodec^=avc]+bestaudio[ext=m4a]/"
-            f"bestvideo[height<={max_height}][vcodec^=h264]+bestaudio[ext=m4a]/"
-            f"best[height<={max_height}][vcodec^=avc]/"
-            f"best[height<={max_height}][vcodec^=h264]/"
-            f"best[height<={max_height}][format_id!*=dash]/"
-            f"bestvideo[height<={max_height}][ext=mp4]+bestaudio[ext=m4a]/"
-            f"best[height<={max_height}][ext=mp4]/"
-            f"best[height<={max_height}]/best"
-        )
+        format_str = _video_format(max_height)
     else:
         format_str = (
             "b[vcodec^=avc]/b[vcodec^=h264]/"
@@ -1018,9 +1058,10 @@ def _download_video_sync(
         cookie_file=cookie_file,
     )
     opts["merge_output_format"] = "mp4"
-
     try:
         with _make_ydl(opts) as ydl:
+            if fit_size and max_bytes:
+                ydl.format_selector = lambda ctx: _select_video_to_fit(ydl, ctx, max_bytes)
             ydl.download([url])
     except ConversionError:
         raise
@@ -1033,6 +1074,8 @@ def _download_video_sync(
                 return fb_path
 
         err_str = str(exc).lower()
+        if max_height and "requested format is not available" in err_str:
+            raise ConversionError("این کیفیت برای این ویدیو در دسترس نیست. یه گزینهٔ دیگه رو امتحان کن.") from None
         if opts.get("cookiefile"):
             log.warning(
                 "video_download_failed_with_cookie_retrying_anonymous",
@@ -1043,8 +1086,10 @@ def _download_video_sync(
             opts_no_cookie.pop("cookiefile", None)
             try:
                 with _make_ydl(opts_no_cookie) as ydl_retry:
+                    if fit_size and max_bytes:
+                        ydl_retry.format_selector = lambda ctx: _select_video_to_fit(ydl_retry, ctx, max_bytes)
                     ydl_retry.download([url])
-            except GroupFileSizeError:
+            except ConversionError:
                 raise
             except Exception as retry_exc:
                 retry_err = str(retry_exc).lower()
@@ -1054,29 +1099,25 @@ def _download_video_sync(
                     or "redirect to login" in retry_err
                 ):
                     raise ConversionError(
-                        "⚠️ اینستاگرام برای مشاهده این پست نیاز به لاگین دارد.\n\n"
-                        "علت: این پست احتمالاً در یک پیج خصوصی (Private) قرار دارد."
+                        "⚠️ اینستاگرام برای دیدن این پست ورود به حساب می‌خواد؛ شاید پیج خصوصی باشه."
                     ) from retry_exc
-                raise ConversionError("دانلود ویدیو پس از تلاش دوباره هم ناموفق بود؛ علت دقیق مشخص نیست.") from retry_exc
+                raise ConversionError("دوباره امتحان کردم، ولی نتونستم ویدیو رو دانلود کنم.") from retry_exc
         else:
             if "login" in err_str or "empty media" in err_str or "redirect to login" in err_str:
                 if is_tiktok:
                     raise ConversionError(
-                        "⚠️ این ویدیو در تیک‌تاک دارای محتوای حساس یا محدودیت سنی (۱۸+) است "
-                        "و نیاز به ورود به حساب دارد."
+                        "⚠️ تیک‌تاک برای دیدن این ویدیو ورود به حساب می‌خواد؛ شاید محدودیت سنی داشته باشه."
                     ) from None
                 raise ConversionError(
-                    "⚠️ اینستاگرام برای مشاهده این پست نیاز به لاگین دارد.\n\n"
-                    "علت: این پست احتمالاً در یک پیج خصوصی (Private) قرار دارد."
+                    "⚠️ اینستاگرام برای دیدن این پست ورود به حساب می‌خواد؛ شاید پیج خصوصی باشه."
                 ) from None
             if "not comfortable for some audiences" in err_str or "log in for access" in err_str:
                 raise ConversionError(
-                    "⚠️ این ویدیو در تیک‌تاک دارای محتوای حساس یا محدودیت سنی (۱۸+) است "
-                    "و نیاز به ورود به حساب دارد."
+                    "⚠️ تیک‌تاک برای دیدن این ویدیو ورود به حساب می‌خواد؛ شاید محدودیت سنی داشته باشه."
                 ) from None
             if "sign in to confirm" in err_str:
                 raise ConversionError(
-                    "⚠️ یوتیوب برای این ویدیو درخواست تأیید هویت (Bot Verification) داده است."
+                    "⚠️ یوتیوب برای دیدن این ویدیو تأیید می‌خواد و فعلاً نمی‌تونم دانلودش کنم."
                 ) from None
             raise
 
@@ -1087,7 +1128,7 @@ def _download_video_sync(
         candidates = [p for p in work_dir.glob("*") if p.is_file() and p.stat().st_size > 0]
 
     if not candidates:
-        raise ConversionError("دانلود ویدیو ناموفق بود (فایلی ذخیره نشد).")
+        raise ConversionError("نتونستم ویدیو رو دانلود کنم؛ فایلی ذخیره نشد.")
 
     # Prefer .mp4 if multiple
     mp4s = [p for p in candidates if p.suffix.lower() == ".mp4"]
@@ -1145,7 +1186,7 @@ def _download_audio_sync(
         candidates = [p for p in work_dir.glob("*") if p.is_file() and p.stat().st_size > 0]
 
     if not candidates:
-        raise ConversionError("استخراج صوت ناموفق بود.")
+        raise ConversionError("نتونستم صدا رو از فایل جدا کنم.")
 
     return candidates[0]
 
@@ -1452,10 +1493,11 @@ async def download_video(
     max_height: int | None = None,
     max_bytes: int | None = None,
     cookie_file: str | None = None,
+    fit_size: bool = False,
 ) -> Path:
     """Async wrapper for video downloading."""
     return await asyncio.to_thread(
-        _download_video_sync, url, work_dir, max_height, max_bytes, cookie_file
+        _download_video_sync, url, work_dir, max_height, max_bytes, cookie_file, fit_size
     )
 
 

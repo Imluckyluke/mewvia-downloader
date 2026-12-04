@@ -27,6 +27,9 @@ class _FakeYDL:
     def extract_info(self, url: str, download: bool = False) -> dict | None:
         return self.info
 
+    def build_format_selector(self, spec):
+        return dl.yt_dlp.YoutubeDL({"quiet": True}).build_format_selector(spec)
+
 
 def _install_info(monkeypatch: pytest.MonkeyPatch, info: dict | None) -> None:
     monkeypatch.setattr(dl, "_make_ydl", lambda opts: _FakeYDL(info))
@@ -46,7 +49,8 @@ def test_youtube_video_mode(monkeypatch: pytest.MonkeyPatch) -> None:
             "duration": 30,
             "uploader": "Creator",
             "thumbnail": "https://example.com/t.jpg",
-            "formats": [{"vcodec": "avc1", "acodec": "none", "ext": "mp4"}],
+            "formats": [{"vcodec": "avc1", "acodec": "aac", "ext": "mp4", "height": 720,
+                         "protocol": "https", "format_id": "720", "filesize": 1200}],
         },
     )
 
@@ -59,6 +63,7 @@ def test_youtube_video_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     assert info.is_playlist is False
     assert info.title == "A video"
     assert info.duration_seconds == 30
+    assert info.video_qualities == ((720, 1200),)
 
 
 def test_youtube_playlist_mode(monkeypatch: pytest.MonkeyPatch) -> None:

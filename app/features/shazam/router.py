@@ -143,7 +143,7 @@ async def execute_shazam_flow(
         except Exception as exc:
             log.error("shazam_flow_failed", error=str(exc))
             if status_msg is not None:
-                await status_msg.edit_text("❌ شناسایی آهنگ ناموفق بود. بخش واضح‌تری از آهنگ بفرست یا دوباره امتحان کن.")
+                await status_msg.edit_text("❌ نتونستم آهنگ رو تشخیص بدم. یه بخش واضح‌ترش رو بفرست یا دوباره امتحان کن.")
 
 
 @router.message(Command("shazam", "findsong", "songid"))
@@ -199,7 +199,7 @@ async def view_shazam_lyrics(query: CallbackQuery) -> None:
     lyrics = await fetch_lyrics(track.title, track.artist)
     if not lyrics:
         if isinstance(query.message, Message):
-            await query.message.reply("متأسفانه متن ترانه‌ای برای این آهنگ یافت نشد.")
+            await query.message.reply("متن این آهنگ رو پیدا نکردم.")
         return
 
     registry = await ready_registry()

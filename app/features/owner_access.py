@@ -2,19 +2,21 @@
 
 from contextlib import suppress
 import re
+from time import monotonic
 
 from aiogram import F, Router, html
 from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject
-from aiogram.types import CallbackQuery, ChatMemberUpdated, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, ChatMemberUpdated, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy import select
 
 from app.config import Settings
 from app.core.units import fa_digits, fa_to_en_digits, human_bytes
 from app.db import access
 from app.features.bot_api_settings import BotAPIOwner
-from app.media.user_transfer import upload_limit
+from app.media.user_transfer import ACTIVE_LIMIT, QUEUE_LIMIT, queue_counts, upload_limit
 from app.runtime_settings import LIMITS, save_runtime_settings
 from app.ui.rich import edit_rich, send_rich, text_blocks
 
@@ -22,6 +24,8 @@ router = Router(name="owner_access")
 router.message.filter(BotAPIOwner())
 router.callback_query.filter(BotAPIOwner())
 PAGE = 8
+_CAP_LABELS = {"private": "پی‌وی", "group": "گروه", "mirror": "میرور"}
+_PROMPT_PREFIX = "✏️ تنظیمات مالک · "
 
 
 def button(text: str, data: str) -> InlineKeyboardButton:
@@ -37,23 +41,123 @@ def settings_panel(settings: Settings):
         f"سقف میرور لینک: <b>{human_bytes(settings.mirror_limit)}</b>\n"
         f"سقف میرور فایل تلگرام: <b>{human_bytes(min(settings.mirror_limit, settings.download_limit))}</b>\n"
         f"نشانی میرور: {mirror}\n\n"
-        "برای تغییر سقف، دستور زیر رو با مقدار دلخواه بفرست (واحد MB؛ صفر = پیش‌فرض):\n"
-        "<code>/limits 1000 40 1000</code> · به‌ترتیب پی‌وی، گروه، میرور\n"
-        "برای تغییر نشانی میرورِ فعال:\n<code>/mirrorurl https://files.example.com</code>\n\n"
-        "نصب، به‌روزرسانی، توقف سرویس، حذف، توکن و پورت محلی از منوی نصاب روی سرور مدیریت می‌شن.",
+        "برای عوض کردن هر تنظیم، دکمه‌ش رو بزن.",
         InlineKeyboardMarkup(inline_keyboard=[
-            [button("آمار و دسترسی", "access:home"), button("تنظیم Bot API", "bot_api:open")],
+            [button(f"سقف {label}", f"access:cap:{key}") for key, label in _CAP_LABELS.items()],
+            *([[button("🔗 آدرس میرور", "access:input:url")]] if settings.file_link_base_url else []),
+            [button("📊 آمار و دسترسی", "access:home"), button("⚙️ تنظیم Bot API", "bot_api:open")],
+            [button("📥 وضعیت صف", "access:queue")],
             [button("‹ منو", "menu:home")],
         ]),
     )
 
 
-@router.callback_query(F.data == "access:settings")
-async def show_settings(query: CallbackQuery, settings: Settings) -> None:
+@router.callback_query(F.data == "access:queue")
+async def show_queue(query: CallbackQuery) -> None:
     await query.answer()
+    if not isinstance(query.message, Message):
+        return
+    active, waiting = queue_counts()
+    text = (f"<b>📥 صف فایل‌های بالای ۵۰ مگ</b>\n\n"
+            f"در حال انتقال: {active} از {ACTIVE_LIMIT}\nمنتظر: {waiting} از {QUEUE_LIMIT}\n\n"
+            "فایل‌های سبک توی این صف نمی‌مونن.")
+    await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+        [button("🔄 تازه‌سازی", "access:queue"), button("‹ تنظیمات مالک", "access:settings")],
+    ]))
+
+
+@router.callback_query(F.data == "access:settings")
+async def show_settings(query: CallbackQuery, settings: Settings, state: FSMContext) -> None:
+    await query.answer()
+    await state.clear()
     if isinstance(query.message, Message):
         text, kb = settings_panel(settings)
-        await query.message.edit_text(text, reply_markup=kb)
+        await edit_rich(query.message, text_blocks(text), text, markup=kb)
+
+
+def _preset_caps(key: str, settings: Settings) -> tuple[int, ...]:
+    if key == "group" or (key == "private" and not settings.uses_local_api):
+        return (10, 20, 30, 40, 50)
+    return (50, 100, 250, 500, 1000, 2000)
+
+
+@router.callback_query(F.data.regexp(r"^access:cap:(private|group|mirror)$"))
+async def show_cap(query: CallbackQuery, settings: Settings, state: FSMContext) -> None:
+    await query.answer()
+    await state.clear()
+    if not isinstance(query.message, Message):
+        return
+    key = query.data.rsplit(":", 1)[-1]
+    picks = [button(f"{fa_digits(str(n))} MB", f"access:pick:{key}:{n}") for n in _preset_caps(key, settings)]
+    rows = [picks[i:i + 3] for i in range(0, len(picks), 3)]
+    rows += [[button("پیش‌فرض", f"access:pick:{key}:0"), button("مقدار دلخواه", f"access:input:{key}")],
+             [button("‹ تنظیمات مالک", "access:settings")]]
+    text = f"<b>سقف {_CAP_LABELS[key]}</b>\nیه مقدار انتخاب کن. سقف واقعی تلگرام همچنان اعمال می‌شه."
+    await edit_rich(query.message, text_blocks(text), text, markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@router.callback_query(F.data.regexp(r"^access:pick:(private|group|mirror):[0-9]{1,4}$"))
+async def pick_cap(query: CallbackQuery, settings: Settings, state: FSMContext) -> None:
+    _, _, key, raw = query.data.split(":")
+    value = int(raw)
+    if value not in (0, *_preset_caps(key, settings)):
+        await query.answer("این مقدار توی گزینه‌ها نیست.", show_alert=True)
+        return
+    try:
+        save_runtime_settings(settings, **{LIMITS[key][0]: value})
+    except (OSError, ValueError):
+        await query.answer("نتونستم تنظیم رو ذخیره کنم.", show_alert=True)
+        return
+    await show_settings(query, settings, state)
+
+
+@router.callback_query(F.data.regexp(r"^access:input:(private|group|mirror|url)$"))
+async def ask_setting(query: CallbackQuery, settings: Settings, state: FSMContext) -> None:
+    key = query.data.rsplit(":", 1)[-1]
+    if key == "url" and not settings.file_link_base_url:
+        await query.answer("میرور هنوز روی سرور فعال نشده.", show_alert=True)
+        return
+    await query.answer()
+    if not isinstance(query.message, Message):
+        return
+    await state.clear()
+    if key == "url":
+        prompt = "آدرس میرور\nروی همین پیام ریپلای کن و فقط آدرس رو بفرست؛ مثل https://files.example.com"
+    else:
+        ceiling = fa_digits(str(LIMITS[key][1]))
+        prompt = f"سقف {_CAP_LABELS[key]}\nروی همین پیام ریپلای کن و فقط یه عدد از ۰ تا {ceiling} بفرست (MB؛ صفر یعنی پیش‌فرض)."
+    sent = await query.message.answer(_PROMPT_PREFIX + prompt, reply_markup=ForceReply(input_field_placeholder="مقدار جدید"))
+    await state.set_data({"owner_input": key, "prompt_id": sent.message_id, "expires": monotonic() + 300})
+
+
+@router.message(F.text, F.reply_to_message.text.startswith(_PROMPT_PREFIX),
+                F.reply_to_message.from_user.id == F.bot.id)
+async def receive_setting(message: Message, settings: Settings, state: FSMContext) -> None:
+    nav = InlineKeyboardMarkup(inline_keyboard=[[button("‹ تنظیمات مالک", "access:settings")]])
+    data = await state.get_data()
+    key = data.get("owner_input")
+    if not key or data.get("prompt_id") != message.reply_to_message.message_id or monotonic() >= data["expires"]:
+        await message.answer("وقت این پیام تموم شده. دوباره از تنظیمات مالک شروع کن.", reply_markup=nav)
+        return
+    value = message.text.strip()
+    try:
+        if key == "url":
+            save_runtime_settings(settings, file_link_base_url=value)
+        else:
+            digits = fa_to_en_digits(value)
+            if not re.fullmatch(r"[0-9]{1,4}", digits):
+                raise ValueError
+            save_runtime_settings(settings, **{LIMITS[key][0]: int(digits)})
+    except ValueError:
+        await message.answer("این مقدار درست نیست. روی پیام درخواست دوباره ریپلای کن یا برگرد به تنظیمات.", reply_markup=nav)
+        return
+    except OSError:
+        await message.answer("نتونستم تنظیم رو ذخیره کنم.", reply_markup=nav)
+        return
+    await state.clear()
+    text, kb = settings_panel(settings)
+    text = "✅ ذخیره شد.\n\n" + text
+    await send_rich(message, text_blocks(text), text, markup=kb)
 
 
 @router.message(Command("limits", "mirrorurl"))
@@ -170,8 +274,8 @@ async def screen(session, settings: Settings, kind: str = "home", page: int = 0,
 @router.message(Command("access"))
 async def show(message: Message, settings: Settings, session=None) -> None:
     if session is not None:
-        text, kb, blocks = await screen(session, settings, rich=True)
-        await send_rich(message, blocks, text, markup=kb)
+        text, kb = await screen(session, settings)
+        await message.answer(text, reply_markup=kb)
 
 
 @router.callback_query(F.data.regexp(r"^access:(?:home|list:(?:group|user):[0-9]{1,6}|set:(?:group|user):-?[0-9]{1,16}:[01]:[0-9]{1,6})$"))
@@ -194,9 +298,12 @@ async def navigate(query: CallbackQuery, settings: Settings, session=None) -> No
         if ident == 0:
             kind = "home"
     await query.answer("ذخیره شد" if action == "set" else None)
-    text, kb, blocks = await screen(session, settings, kind, page, rich=True)
-    with suppress(TelegramBadRequest):
-        await edit_rich(query.message, blocks, text, markup=kb)
+    text, kb = await screen(session, settings, kind, page)
+    try:
+        await query.message.edit_text(text, reply_markup=kb)
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in exc.message.lower():
+            await query.message.answer(text, reply_markup=kb)
 
 
 @router.my_chat_member(F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP}))

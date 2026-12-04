@@ -200,7 +200,7 @@ async def test_upload_retries_reuse_file_and_finally_close(monkeypatch, tmp_path
     attempts = []
     captured = []
 
-    async def fetch(url, file, folder, limit, *, blocked_ips, timeout, progress):
+    async def fetch(url, file, folder, limit, *, blocked_ips, timeout, progress, admit):
         assert timeout == settings.direct_download_timeout
         captured.append(file)
         file.write(b"image data")
@@ -231,7 +231,7 @@ async def test_upload_retries_reuse_file_and_finally_close(monkeypatch, tmp_path
     if succeed:
         status.delete.assert_awaited_once()
     else:
-        assert "۳ تلاش" in status.edit_text.await_args.args[0]
+        assert "۳ بار تلاش" in status.edit_text.await_args.args[0]
         assert "ارسال در مهلت این تلاش تأیید نشد" in status.edit_text.await_args.args[0]
 
 
@@ -250,7 +250,7 @@ async def test_direct_download_reports_failure_stage_and_cause(monkeypatch, tmp_
     monkeypatch.setattr(relay, "download_direct_file", AsyncMock(side_effect=error))
     await relay.transfer_file(message, "https://example.org/file.zip", None, settings)
     text = status.edit_text.await_args.args[0]
-    assert "دانلود ناموفق" in text and reason in text
+    assert "نتونستم فایل رو دانلود کنم" in text and reason in text
 
 
 @pytest.mark.asyncio
@@ -285,7 +285,7 @@ async def test_total_upload_deadline_closes_file_and_ends_retries(monkeypatch, t
     upload.assert_awaited_once()
     assert files[0].closed
     assert not relay._queue.active
-    assert "مهلت ارسال تمام شد" in status.edit_text.await_args.args[0]
+    assert "وقت ارسال تموم شد" in status.edit_text.await_args.args[0]
     assert status.edit_text.await_args.kwargs["reply_markup"] is None
 
 

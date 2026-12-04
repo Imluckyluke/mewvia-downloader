@@ -155,4 +155,4 @@ async def test_partial_attachment_is_not_published(tmp_path):
     bot.download_file.assert_awaited_once()
     assert not list(tmp_path.iterdir())
     assert "لینک ساخته نشد" in edit.await_args.args[0]
-    assert "فایل کامل از تلگرام دریافت نشد" in edit.await_args.args[0]
+    assert "تلگرام فایل رو کامل نفرستاد" in edit.await_args.args[0]

@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch for a Mewvia local Bot API activation request
+
+[Path]
+PathExists=/var/lib/mewvia-downloader/bot-api-activate
+
+[Install]
+WantedBy=multi-user.target

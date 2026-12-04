@@ -131,10 +131,10 @@ async def handle_music_action(
     ctx = await get_download_context(token)
     if (not isinstance(message, Message) or not ctx or ctx.get("expires", 0) <= time.time()
             or ctx.get("chat_id") != message.chat.id):
-        await query.answer("این دکمه منقضی شده. دوباره لینک را دانلود کن.", show_alert=True)
+        await query.answer("وقت این دکمه تموم شده. لینک رو دوباره بفرست.", show_alert=True)
         return
     if ctx.get("owner_id") != query.from_user.id:
-        await query.answer("این دکمه برای کسی است که لینک را فرستاده.", show_alert=True)
+        await query.answer("این دکمه فقط برای کسیه که لینک رو فرستاده.", show_alert=True)
         return
     media = message.audio if ctx["kind"] == "audio" else message.video
     file_id = media.file_id if media else ctx.get("file_id", "")
@@ -218,6 +218,6 @@ async def handle_music_action(
         await bot.send_message(text=f"❌ {html.quote(str(exc))}", **reply)
     except Exception as exc:
         log.warning("download_music_action_failed", action=action, error_type=type(exc).__name__)
-        await bot.send_message(text="❌ آماده‌سازی ناموفق بود؛ دوباره امتحان کن.", **reply)
+        await bot.send_message(text="❌ نتونستم آماده‌ش کنم. یه بار دیگه امتحان کن.", **reply)
     finally:
         _BUSY.discard(token)

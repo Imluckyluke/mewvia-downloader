@@ -26,7 +26,8 @@ from app.core.logging import get_logger
 from app.core.errors import ConversionError
 from app.core.units import fa_digits, human_bytes
 from app.media.direct_file import CHUNK_SIZE, DirectFileError, download_direct_file
-from app.media.user_transfer import GroupFileSizeError, check_transfer_size, transfer_scope, upload_limit
+from app.media.user_transfer import (GroupFileSizeError, admit_transfer, check_transfer_size, notify_queue,
+                                     track_transfer, transfer_phase, transfer_scope, transfers, transfer_status, upload_limit)
 from app.ui.progress import render_activity_bar
 from app.ui.rich import edit_rich, send_rich, text_blocks
 from app.ui.transfer_progress import TransferProgress
@@ -48,6 +49,35 @@ def is_bare_file_url(url: str) -> bool:
         return urlsplit(url).path.lower().endswith(_FILE_SUFFIXES)
     except ValueError:
         return False
+
+
+def _downloads(user: int):
+    jobs = [(key, job) for key, job in transfers.items() if job.user_id == user][:12]
+    rows = [[InlineKeyboardButton(text=f"⏹ توقف · {job.label} · {transfer_status(job)}",
+                                  callback_data=f"downloads:stop:{key}")] for key, job in jobs]
+    rows.append([InlineKeyboardButton(text="🔄 تازه‌سازی", callback_data="downloads:open"),
+                 InlineKeyboardButton(text="‹ منو", callback_data="menu:home")])
+    text = "<b>📥 دانلودهای من</b>\n" + ("برای توقف، روی همون درخواست بزن." if jobs else "الان انتقال فعالی نداری.")
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data.startswith("downloads:"), F.message.chat.type == ChatType.PRIVATE)
+async def downloads_panel(query: CallbackQuery) -> None:
+    data = query.data or ""
+    user = query.from_user.id
+    if data.startswith("downloads:stop:"):
+        job = transfers.get(data.removeprefix("downloads:stop:"))
+        if job is None or job.user_id != user or job.task is None or job.task.done() or job.task.cancelling():
+            await query.answer("این انتقال دیگه قابل توقف نیست.", show_alert=True)
+            return
+        job.task.cancel()
+        await query.answer("درخواست توقف ثبت شد.")
+    else:
+        await query.answer()
+    text, markup = _downloads(user)
+    if isinstance(query.message, Message):
+        with suppress(TelegramAPIError):
+            await edit_rich(query.message, text_blocks(text), text, markup=markup)
 
 
 @router.callback_query(F.data.startswith(_STOP))
@@ -192,27 +222,21 @@ async def transfer_file(message: Message, url: str, bot: Bot, settings: Settings
     if message.from_user is None:
         return
     user = message.from_user.id
+    track_transfer("فایل مستقیم")
     nonce = _STOP + token_urlsafe(9)
-    try:
-        ready, position = _queue.join(nonce)
-    except DirectFileError as exc:
-        await message.reply(str(exc))
-        return
     markup = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="⏹ توقف", callback_data=nonce),
     ]])
     status = None
     try:
         downloading = f"<b>⬇️ دانلود فایل</b>\n<code>{render_activity_bar()}</code>\nدر حال اتصال به سرور لینک…"
-        text = (f"<b>⏳ در صف انتقال</b>\nجایگاه هنگام ورود: {fa_digits(str(position))}"
-                if position else downloading)
-        status = await send_rich(message, text_blocks(text), text, markup=markup, reply=True)
+        status = await send_rich(message, text_blocks(downloading), downloading, markup=markup, reply=True)
         task = asyncio.current_task()
         assert task is not None
         _stoppable[nonce] = (user, message.chat.id, status.message_id, task)
-        await ready
-        if position:
-            await _note(status, downloading, markup=markup)
+        async def waiting(position: int) -> None:
+            await _note(status, f"⏳ توی صف فایل‌های حجیم هستی · نوبت {fa_digits(str(position))}", markup=markup)
+        notify_queue(waiting)
         try:
             with TemporaryFile(mode="w+b", dir=settings.tmp_dir) as file:
                 async with TransferProgress(status, "⬇️ دانلود فایل", reply_markup=markup) as progress:
@@ -225,8 +249,10 @@ async def transfer_file(message: Message, url: str, bot: Bot, settings: Settings
                         blocked_ips=settings.leech_blocked_ips,
                         timeout=settings.direct_download_timeout,
                         progress=on_progress,
+                        admit=admit_transfer,
                     )
-                check_transfer_size(size)
+                await admit_transfer(size)
+                transfer_phase("در حال ارسال")
                 upload_timeout = settings.direct_upload_timeout
                 try:
                     async with asyncio.timeout(upload_timeout):
@@ -236,16 +262,16 @@ async def transfer_file(message: Message, url: str, bot: Bot, settings: Settings
                 except TimeoutError:
                     upload_error = ""
             if upload_error == "":
-                await _note(status, "<b>⌛ مهلت ارسال تمام شد</b>\nفایل موقت ربات پاک شد. اگر تلگرام فایل رو قبلاً گرفته باشه، ممکنه پیام هنوز برسه.")
+                await _note(status, "<b>⌛ وقت ارسال تموم شد</b>\nفایل موقت رو پاک کردم. اگه تلگرام فایل رو گرفته باشه، هنوز ممکنه پیام برسه.")
             elif upload_error is None:
                 with suppress(TelegramAPIError, TimeoutError):
                     await status.delete()
             else:
-                await _note(status, f"<b>❌ ارسال ناموفق</b>\nآخرین تلاش: {upload_error}\nبعد از ۳ تلاش، فایل موقت پاک شد.")
+                await _note(status, f"<b>❌ نتونستم فایل رو بفرستم</b>\nآخرین تلاش: {upload_error}\nبعد از ۳ بار تلاش، فایل موقت رو پاک کردم.")
         except GroupFileSizeError as exc:
             await _note(status, escape(str(exc)))
         except (DirectFileError, ConversionError) as exc:
-            await _note(status, f"<b>❌ دانلود ناموفق</b>\n{escape(str(exc))}\nسقف فعلی: {current_limit}.")
+            await _note(status, f"<b>❌ نتونستم فایل رو دانلود کنم</b>\n{escape(str(exc))}\nسقف فعلی: {current_limit}.")
         except (aiohttp.ClientError, TimeoutError, OSError, ValueError) as exc:
             log.warning("direct_file_download_failed", error_type=type(exc).__name__)
             if isinstance(exc, aiohttp.SocketTimeoutError):
@@ -264,11 +290,10 @@ async def transfer_file(message: Message, url: str, bot: Bot, settings: Settings
                 reason = "فضای موقت سرور برای ادامهٔ دانلود کافی نیست."
             else:
                 reason = "نوشتن یا خواندن فایل موقت روی سرور ممکن نبود."
-            await _note(status, f"<b>❌ دانلود ناموفق</b>\n{reason}")
+            await _note(status, f"<b>❌ نتونستم فایل رو دانلود کنم</b>\n{reason}")
     except asyncio.CancelledError:
         if status is not None:
             await _note(status, "<b>⏹ انتقال متوقف شد</b>\nاگر تلگرام فایل رو قبلاً دریافت کرده باشه، ممکنه پیام ارسال بشه.")
         raise
     finally:
         _stoppable.pop(nonce, None)
-        _queue.finish(nonce, ready)

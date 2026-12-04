@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings
 from app.core.logging import get_logger
+from app.core.units import human_bytes
 from app.db import access
 from app.ui.rich import edit_rich, send_rich, text_blocks
 
@@ -29,9 +30,9 @@ log = get_logger(__name__)
 HOME = (
     "<b>⬇️ دانلودر</b>\n"
     "لینک ویدیو، آهنگ یا پست رو همین‌جا بفرست تا دانلود شروع بشه.\n\n"
-    "برای فایل مستقیم، جست‌وجوی آهنگ یا راهنما از دکمه‌های زیر استفاده کن."
+    "دنبال آهنگی یا لینک مستقیم داری؟ دکمه‌های پایین رو ببین."
 )
-LYRICS_HELP = "برای دریافت متن آهنگ: <code>/lyrics نام خواننده | نام آهنگ</code>"
+LYRICS_HELP = "برای پیدا کردن متن آهنگ، این‌طوری بفرست: <code>/lyrics نام خواننده | نام آهنگ</code>"
 
 
 class AccessMiddleware(BaseMiddleware):
@@ -107,13 +108,12 @@ def _home_keyboard(admin: bool, *, bot_api_owner: bool = False) -> InlineKeyboar
          InlineKeyboardButton(text="📎 فایل مستقیم", callback_data="home:file")],
         [InlineKeyboardButton(text="🎵 جست‌وجوی آهنگ", callback_data="msearch:prompt"),
          InlineKeyboardButton(text="🎙 متن و تشخیص آهنگ", callback_data="home:music")],
+        [InlineKeyboardButton(text="📥 دانلودهای من", callback_data="downloads:open")],
     ]
     if admin:
         rows.append([InlineKeyboardButton(text="مدیریت کوکی اینستاگرام", callback_data="igc:list")])
     if bot_api_owner:
         rows.append([InlineKeyboardButton(text="⚙️ تنظیمات مالک", callback_data="access:settings")])
-        rows.append([InlineKeyboardButton(text="📊 آمار و دسترسی", callback_data="access:home")])
-        rows.append([InlineKeyboardButton(text="⚙️ تنظیم Bot API", callback_data="bot_api:open")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -130,11 +130,11 @@ def _home_router() -> Router:
         await state.clear()
         if not isinstance(query.message, Message):
             return
-        limit = "۲٬۰۰۰ مگابایت" if settings.uses_local_api else "۵۰ مگابایت"
+        limit = human_bytes(settings.upload_limit)
         guides = {
             "home:media": "<b>🎬 دانلود رسانه</b>\n\nلینک ویدیو، آهنگ یا پست رو بفرست؛ نیازی به دستور نیست. زیر فایل، دکمه‌های «آهنگ» و «متن آهنگ» رو می‌بینی.",
             "home:file": f"<b>📎 فایل مستقیم</b>\n\nلینک مستقیم ZIP و فایل‌های مشابه رو همین‌جا بفرست. اگر لینک پسوند نداره، از این دستور استفاده کن:\n<code>/Dme https://example.com/file</code>\n\nسقف فعلی: <b>{limit}</b> · فقط در پی‌وی",
-            "home:music": "<b>🎙 متن و تشخیص آهنگ</b>\n\nبرای تشخیص، روی یک صوت یا ویدیو ریپلای کن و /shazam بزن.\nبرای متن آهنگ: <code>/lyrics نام خواننده | نام آهنگ</code>",
+            "home:music": "<b>🎙 متن و تشخیص آهنگ</b>\n\nاسم آهنگ رو نمی‌دونی؟ روی صدا یا ویدیو ریپلای کن و /shazam رو بفرست.\nبرای پیدا کردن متن آهنگ: <code>/lyrics نام خواننده | نام آهنگ</code>",
         }
         text = guides[query.data]
         await edit_rich(query.message, text_blocks(text), text, markup=InlineKeyboardMarkup(inline_keyboard=[[

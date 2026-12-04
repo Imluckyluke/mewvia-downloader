@@ -70,7 +70,8 @@ from app.media.lyrics import (
     fetch_lyrics,
 )
 from app.media.probe import probe
-from app.media.user_transfer import GroupFileSizeError, check_transfer_size, size_caption, transfer_scope, upload_limit
+from app.media.user_transfer import (GroupFileSizeError, admit_transfer, notify_queue, size_caption,
+                                     track_transfer, transfer_phase, transfer_scope, upload_limit)
 from app.middlewares.group_guard import store_panel
 from app.ui.emoji import EmojiRegistry, get_emoji_registry
 from app.ui.kb import KB, inline_button
@@ -182,6 +183,12 @@ async def _perform_download(
     title = str(ctx.get("title", "media"))
     start_time = time.perf_counter()
     limit = upload_limit(settings, chat_id)
+    track_transfer(platform_key)
+
+    async def waiting(position: int) -> None:
+        await _edit_status(status_msg, f"⏳ توی صف فایل‌های حجیم هستی · نوبت {fa_digits(str(position))}")
+
+    notify_queue(waiting)
 
     settings.tmp_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=settings.tmp_dir) as tmp_dir:
@@ -207,13 +214,8 @@ async def _perform_download(
 
         try:
             if action.startswith("video"):
-                max_h: int | None = None
-                if action == "video_720":
-                    max_h = 720
-                elif action == "video_480":
-                    max_h = 480
-                elif action == "video_360":
-                    max_h = 360
+                match = re.fullmatch(r"video_(2160|1440|1080|720|480|360|240|144)", action)
+                max_h = int(match[1]) if match else None
 
                 async def _do_video() -> Path:
                     return await download_video(
@@ -222,6 +224,7 @@ async def _perform_download(
                         max_height=max_h,
                         max_bytes=limit,
                         cookie_file=cookie_file_str,
+                        **({"fit_size": True} if action == "video_fit" else {}),
                     )
 
                 downloaded_file = await watch_download(status_msg, lambda: run_media_job(
@@ -229,12 +232,15 @@ async def _perform_download(
                 ), "⬇️ دانلود ویدیو"
                 )
                 file_size = downloaded_file.stat().st_size
-                check_transfer_size(file_size)
+                await admit_transfer(file_size)
+                transfer_phase("در حال ارسال")
 
                 if file_size > limit:
                     limit_str = human_bytes(limit)
                     size_str = human_bytes(file_size)
-                    err_msg = f"❌ حجم ویدیو ({size_str}) بیشتر از سقف مجاز ({limit_str}) است."
+                    err_msg = f"❌ حجم ویدیو {size_str}ه، ولی توی این چت تا {limit_str} می‌تونم بفرستم."
+                    if platform_key == "youtube":
+                        err_msg += " لینک رو دوباره بفرست و «متناسب با سقف حجم» یا یه کیفیت پایین‌تر رو بزن."
                     await _notify_error(
                         status_msg,
                         err_msg,
@@ -306,7 +312,7 @@ async def _perform_download(
                 ), "⬇️ دانلود صدا"
                 )
                 file_size = downloaded_file.stat().st_size
-                check_transfer_size(file_size)
+                await admit_transfer(file_size)
 
                 if file_size > limit:
                     limit_str = human_bytes(limit)
@@ -335,7 +341,7 @@ async def _perform_download(
                 if lyrics:
                     embed_lyrics_to_mp3(downloaded_file, lyrics)
                 file_size = downloaded_file.stat().st_size
-                check_transfer_size(file_size)
+                await admit_transfer(file_size)
                 if file_size > limit:
                     raise ConversionError("حجم فایل بیشتر از سقف ارسال است.")
 
@@ -400,7 +406,7 @@ async def _perform_download(
                     settings, _do_gallery, stage="download_gallery", timeout=settings.media_download_timeout,
                 )
                 if not gallery_files:
-                    raise ConversionError("هیچ عکسی برای دانلود یافت نشد.")
+                    raise ConversionError("عکسی پیدا نکردم که بتونم دانلود کنم.")
 
                 gallery_sizes = {f: f.stat().st_size for f in gallery_files}
                 if chat_id < 0 and any(size > limit for size in gallery_sizes.values()):
@@ -409,11 +415,11 @@ async def _perform_download(
                 valid_gallery = [f for f in gallery_files if gallery_sizes[f] <= limit]
                 if not valid_gallery:
                     limit_str = human_bytes(limit)
-                    raise ConversionError(f"حجم فایل‌های گالری بیش از حد مجاز ({limit_str}) است.")
+                    raise ConversionError(f"فایل‌های گالری از سقف این چت ({limit_str}) بزرگ‌ترن.")
                 gallery_files = valid_gallery
                 upload_size = sum(gallery_sizes[f] for f in gallery_files)
                 for path in gallery_files:
-                    check_transfer_size(gallery_sizes[path])
+                    await admit_transfer(gallery_sizes[path])
                 gallery_caption_lines = [f"حجم کل فایل‌های گالری: <code>{human_bytes(upload_size)}</code>"]
                 if title:
                     gallery_caption_lines.append(
@@ -615,7 +621,7 @@ async def _perform_download(
                     embed_lyrics_to_mp3(downloaded_file, lyrics)
 
                 file_size = downloaded_file.stat().st_size
-                check_transfer_size(file_size)
+                await admit_transfer(file_size)
                 if file_size > limit:
                     raise ConversionError("حجم فایل بیشتر از سقف ارسال است.")
 
@@ -652,7 +658,7 @@ async def _perform_download(
             elif action in ("pl_zip", "pl_audio_all", "pl_audio_first5", "pl_video_all"):
                 items = list(ctx.get("playlist_items") or [])
                 if not items:
-                    raise ConversionError("ترکی در این پلی‌لیست برای دانلود یافت نشد.")
+                    raise ConversionError("توی این پلی‌لیست ترکی برای دانلود پیدا نکردم.")
 
                 is_zip = action == "pl_zip"
                 items_to_download = items[:5] if action == "pl_audio_first5" else items[:100]
@@ -754,7 +760,7 @@ async def _perform_download(
                         if f_size > limit:
                             group_size_blocked |= chat_id < 0
                             continue
-                        check_transfer_size(f_size)
+                        await admit_transfer(f_size)
                         total_bytes += f_size
                         sent_count += 1
 
@@ -868,9 +874,9 @@ async def _perform_download(
                         raise ConversionError(
                             "❌ حجم فایل ZIP آلبوم "
                             f"({human_bytes(zip_size)}) بیشتر از سقف مجاز ({limit_str}) است.\n"
-                            "لطفاً گزینه «ارسال دونه‌دونه ترک‌ها (MP3)» را انتخاب کنید."
+                            "به‌جاش «ارسال دونه‌دونه ترک‌ها (MP3)» رو بزن."
                         )
-                    check_transfer_size(zip_size)
+                    await admit_transfer(zip_size)
                     caption = (
                         f"{registry.text('zip')} <b>آلبوم کامل: {html.quote(title)}</b>\n\n"
                         f"{registry.text('bullet')} تعداد: "
@@ -923,6 +929,9 @@ async def _perform_download(
             )
             log.info("downloader_success", platform=platform_key, user_id=user_id, size=file_size)
 
+        except asyncio.CancelledError:
+            await _edit_status(status_msg, "⏹ دانلود متوقف شد.")
+            raise
         except MewviaError as exc:
             if cookie_record:
                 await repo_cookie.record_usage(cookie_record.id, success=False, error=str(exc))
@@ -951,7 +960,7 @@ async def _perform_download(
             elif isinstance(exc, TelegramAPIError):
                 err = "❌ تلگرام درخواست ربات برای ارسال رسانه رو نپذیرفت."
             else:
-                err = "❌ آماده‌سازی رسانه ناموفق بود. علت دقیق مشخص نیست؛ دوباره امتحان کن."
+                err = "❌ نتونستم فایل رو آماده کنم. یه بار دیگه امتحان کن."
             await _notify_error(
                 status_msg,
                 err,
@@ -971,7 +980,7 @@ async def _handle_url_input(
 ) -> None:
     """Analyze the given URL and present options for YouTube/Playlists or auto-download directly."""
     registry = await ready_registry()
-    text = f"⏳ <b>در حال دریافت اطلاعات لینک…</b>\n<code>{render_activity_bar()}</code>"
+    text = f"⏳ <b>دارم لینک رو بررسی می‌کنم…</b>\n<code>{render_activity_bar()}</code>"
     status = await send_rich(message, text_blocks(text), text, reply=True)
     status_msg: Message | None = status if isinstance(status, Message) else None
 
@@ -998,8 +1007,8 @@ async def _handle_url_input(
         return
     except Exception as exc:
         log.warning("downloader_probe_error", error_type=type(exc).__name__)
-        err = ("❌ مهلت دریافت اطلاعات لینک تمام شد." if isinstance(exc, TimeoutError)
-               else "❌ دریافت اطلاعات لینک ناموفق بود؛ علت دقیق مشخص نیست.")
+        err = ("❌ بررسی لینک زیادی طول کشید. دوباره امتحان کن." if isinstance(exc, TimeoutError)
+               else "❌ نتونستم اطلاعات لینک رو بگیرم. یه بار دیگه امتحان کن.")
         await _notify_error(status_msg, err, bot=bot, chat_id=message.chat.id, fallback_msg=message)
         return
 
@@ -1077,30 +1086,29 @@ async def _handle_url_input(
             # YouTube single video
             kb.row(
                 inline_button(
-                    "بهترین کیفیت",
+                    "متناسب با سقف حجم",
+                    callback_data=DownloaderCB(action="video_fit", token=token).pack(),
+                    style=Style.CONFIRM,
+                    registry=registry,
+                ),
+                inline_button(
+                    "کیفیت خودکار",
                     callback_data=DownloaderCB(action="video", token=token).pack(),
                     style=Style.PRIMARY,
                     emoji_slot="video",
                     registry=registry,
                 ),
-                inline_button(
-                    "کیفیت 720p HD",
-                    callback_data=DownloaderCB(action="video_720", token=token).pack(),
-                    style=Style.PRIMARY,
-                    emoji_slot="quality_hd",
-                    registry=registry,
-                ),
             )
+            quality_buttons = [inline_button(
+                f"{height}p" + (f" · ~{human_bytes(size)}" if size else ""),
+                callback_data=DownloaderCB(action=f"video_{height}", token=token).pack(),
+                style=Style.NEUTRAL, registry=registry,
+            ) for height, size in info.video_qualities]
+            for i in range(0, len(quality_buttons), 2):
+                kb.row(*quality_buttons[i:i + 2])
             kb.row(
                 inline_button(
-                    "کیفیت 480p (حجم کم)",
-                    callback_data=DownloaderCB(action="video_480", token=token).pack(),
-                    style=Style.NEUTRAL,
-                    emoji_slot="quality_sd",
-                    registry=registry,
-                ),
-                inline_button(
-                    "استخراج صدا (MP3)",
+                    "فقط صدا (MP3)",
                     callback_data=DownloaderCB(action="audio", token=token).pack(),
                     style=Style.CONFIRM,
                     emoji_slot="audio",
@@ -1152,7 +1160,7 @@ async def _handle_url_input(
                 f"{title_line}"
                 f"{uploader_line}"
                 f"{count_line}\n"
-                "نحوه دانلود را انتخاب کن:"
+                "دوست داری چطوری دانلودش کنی؟"
             )
         else:
             card_text = (
@@ -1160,7 +1168,8 @@ async def _handle_url_input(
                 f"{title_line}"
                 f"{uploader_line}"
                 f"{duration_line}\n"
-                "کیفیت یا فرمت مورد نظرت را انتخاب کن:"
+                f"سقف ارسال توی این چت: <b>{human_bytes(upload_limit(settings, message.chat.id))}</b>\n"
+                "کیفیت دلخواهت رو بزن. برای ویدیوهای حجیم، «متناسب با سقف حجم» رو امتحان کن."
             )
 
         sent_card: Message | None = None
@@ -1254,7 +1263,7 @@ async def cmd_download_url(
     url = extract_first_url(arg_url)
     if not url:
         await message.reply(
-            "لطفاً لینک مورد نظرت را به این شکل بفرست:\n"
+            "لینک رو این‌طوری بفرست:\n"
             "<code>/dl https://instagram.com/reel/...</code>"
         )
         return
@@ -1414,7 +1423,7 @@ async def cancel_download(query: CallbackQuery, callback_data: DownloaderCB) -> 
     user_id = query.from_user.id if query.from_user else 0
     if ctx and _context_owner_mismatch(ctx, user_id, query.message.chat.id):
         await query.answer(
-            "این دکمه برای درخواست شما ثبت نشده است.", show_alert=True
+            "این دکمه فقط برای کسیه که لینک رو فرستاده.", show_alert=True
         )
         return
 
@@ -1446,7 +1455,7 @@ async def execute_download(
     ctx = await get_download_context(token)
     if not ctx:
         await query.answer(
-            "این درخواست منقضی شده است. لطفاً لینک را دوباره بفرستید.", show_alert=True
+            "وقت این درخواست تموم شده. لینک رو دوباره بفرست.", show_alert=True
         )
         return
 
@@ -1454,7 +1463,7 @@ async def execute_download(
     if _context_owner_mismatch(ctx, user_id, msg.chat.id):
         # A forwarded / shared selection card must not let another account
         # spend the original requester's download (or trigger it at all).
-        await query.answer("این دکمه برای درخواست شما ثبت نشده است.", show_alert=True)
+        await query.answer("این دکمه فقط برای کسیه که لینک رو فرستاده.", show_alert=True)
         return
 
     if not await check_daily_quota(session, user_id, query):
@@ -1462,7 +1471,7 @@ async def execute_download(
 
     await query.answer()
     is_pl = action.startswith("pl_")
-    stage_text = "در حال آماده‌سازی و دانلود آلبوم…" if is_pl else "در حال دانلود رسانه از سرور…"
+    stage_text = "دارم آلبوم رو دانلود می‌کنم…" if is_pl else "دارم فایل رو دانلود می‌کنم…"
     progress: ProgressController | Message | None = None
     try:
         progress = await ProgressController.start(
@@ -1477,7 +1486,7 @@ async def execute_download(
         log.warning("progress_controller_start_failed", error=str(p_exc))
         progress = (
             msg
-            if await _edit_status(msg, "⏳ <b>در حال دانلود رسانه از سرور…</b>")
+            if await _edit_status(msg, f"⏳ <b>{stage_text}</b>")
             else None
         )
 
