@@ -135,7 +135,8 @@ def migrate(credentials=None):
             atomic(marker, "1\n")
         atomic(DROPIN, "[Unit]\nRequires=telegram-bot-api.service\nAfter=telegram-bot-api.service\n\n"
                        "[Service]\nSupplementaryGroups=mewvia-tgapi\n", 0o644)
-        atomic(ENV, env.replace("TELEGRAM_API_URL=\n", f"TELEGRAM_API_URL={LOCAL}\n"), 0o640, meta.st_gid)
+        local_env = re.sub(r"(?m)^TELEGRAM_API_URL=$", f"TELEGRAM_API_URL={LOCAL}", env)
+        atomic(ENV, local_env, 0o640, meta.st_gid)
         ctl("daemon-reload")
         expected_id = int(token[0].split(":", 1)[0])
         if call(LOCAL, token[0], "getMe").get("id") != expected_id:

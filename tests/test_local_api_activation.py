@@ -36,7 +36,8 @@ async def test_activation_button_sends_only_one_empty_signal(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("failure", [None, "cloud", "local", "ssh-input"])
-def test_migration_order_and_no_cloud_rollback_after_logout(tmp_path, failure):
+@pytest.mark.parametrize("newline", ["", "\n"])
+def test_migration_order_and_no_cloud_rollback_after_logout(tmp_path, failure, newline):
     script = Path(__file__).resolve().parents[1] / "deploy/activate-local-api.py"
     migrate = runpy.run_path(str(script))["migrate"]
     ctx = migrate.__globals__
@@ -45,7 +46,7 @@ def test_migration_order_and_no_cloud_rollback_after_logout(tmp_path, failure):
     for key in ("DATA", "STATE", "CONFIG"):
         paths[key].mkdir()
     token = "123:" + "a" * 30
-    paths["ENV"].write_text(f"BOT_TOKEN={token}\nTELEGRAM_API_URL=\n")
+    paths["ENV"].write_text(f"BOT_TOKEN={token}\nTELEGRAM_API_URL={newline}")
     events = []
     def staged():
         assert failure != "ssh-input"
