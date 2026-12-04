@@ -1,0 +1,26 @@
+[Unit]
+Description=Mewvia local Telegram Bot API
+After=network-online.target
+Wants=network-online.target
+PartOf=mewvia-downloader.service
+
+[Service]
+User=mewvia-tgapi
+Group=mewvia-tgapi
+EnvironmentFile=/etc/mewvia-downloader/local-api.env
+Environment=TMPDIR=/var/lib/mewvia-tgapi/http-spool
+StateDirectory=mewvia-tgapi
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/mewvia-tgapi
+ExecStartPre=/bin/sh -ec 'test ! -L /var/lib/mewvia-tgapi/http-spool; exec /usr/bin/install -d -m 0700 /var/lib/mewvia-tgapi/http-spool'
+ExecStartPre=/usr/bin/find -P /var/lib/mewvia-tgapi/http-spool -xdev -mindepth 1 -delete
+ExecStart=/opt/mewvia-telegram-bot-api/bin/telegram-bot-api --local --http-ip-address=127.0.0.2 --http-port=8081 --dir=/var/lib/mewvia-tgapi
+Restart=on-failure
+UMask=0027
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

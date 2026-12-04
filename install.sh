@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+set +x
+set -Eeuo pipefail
+umask 077
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+[[ $EUID == 0 && -d /run/systemd/system ]] || { echo 'Run sudo bash install.sh on a systemd host.' >&2; exit 1; }
+[[ ! -e /opt/mewvia-downloader && ! -e /etc/mewvia-downloader && ! -e /etc/systemd/system/mewvia-downloader.service ]] || {
+    echo 'Existing installation detected; refusing to overwrite it.' >&2; exit 1;
+}
+command -v apt-get >/dev/null || { echo 'An apt-based Linux host is required.' >&2; exit 1; }
+source deploy/configure.sh
+LOCAL_API_CREDENTIALS=
+EXISTING_LOCAL_API_URL=
+if [[ -f /etc/telegram-bot-api/credentials && ! -L /etc/telegram-bot-api/credentials \
+    && $(stat -c '%u:%a' /etc/telegram-bot-api/credentials) =~ ^0:(400|600)$ ]]; then
+    LOCAL_API_CREDENTIALS=/etc/telegram-bot-api/credentials
+fi
+if systemctl cat telegram-bot-api.service >/dev/null 2>&1; then
+    echo 'Existing Bot API service detected; choose existing to reuse it rather than installing a second copy.'
+    LOCAL_API_CREDENTIALS=
+    EXISTING_LOCAL_API_URL=http://127.0.0.2:8081
+fi
+configure native
+if [[ $API_MODE == install ]] && { [[ -e /opt/mewvia-telegram-bot-api ]] || systemctl cat telegram-bot-api.service >/dev/null 2>&1; }; then
+    echo 'An existing Bot API was detected; rerun and choose existing.' >&2
+    exit 1
+fi
+apt-get update
+apt-get install -y --no-install-recommends ca-certificates ffmpeg python3.12 python3.12-venv curl unzip
+if ! command -v deno >/dev/null \
+    && ! (command -v node >/dev/null && [[ $(node -p 'Number(process.versions.node.split(".")[0]) >= 24') == true ]]); then
+    case $(uname -m) in
+        x86_64) target=x86_64-unknown-linux-gnu ;;
+        aarch64) target=aarch64-unknown-linux-gnu ;;
+        *) echo 'Install Deno or Node.js 24+ first on this architecture.' >&2; exit 1 ;;
+    esac
+    tmp=$(mktemp -d)
+    trap 'rm -f -- "${tmp:?}/deno.zip" "${tmp:?}/deno"; rmdir -- "$tmp" 2>/dev/null || true' EXIT
+    curl -fsSL --retry 2 "https://github.com/denoland/deno/releases/download/v2.9.8/deno-$target.zip" -o "$tmp/deno.zip"
+    unzip -q "$tmp/deno.zip" deno -d "$tmp"
+    install -m 0755 "$tmp/deno" /usr/local/bin/deno
+fi
+if [[ $API_MODE == install ]]; then
+    apt-get install -y --no-install-recommends git build-essential cmake gperf libssl-dev zlib1g-dev
+    revision=5df614c91dab8662cfbb24a501ec89949fdcfebb
+    build=$(mktemp -d /var/tmp/mewvia-bot-api.XXXXXXXX)
+    chmod 0755 "$build"
+    git init -q "$build"
+    git -C "$build" fetch --depth 1 https://github.com/tdlib/telegram-bot-api.git "$revision"
+    git -C "$build" checkout --detach FETCH_HEAD
+    git -C "$build" submodule update --init --recursive --depth 1
+    git -C "$build" apply "$PWD/deploy/local-bot-api-long-upload.patch"
+    cmake -S "$build" -B "$build/build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/mewvia-telegram-bot-api
+    (umask 022; cmake --build "$build/build" --target install -j 1)
+    getent group mewvia-tgapi >/dev/null || groupadd --system mewvia-tgapi
+    id mewvia-tgapi >/dev/null 2>&1 || useradd --system -g mewvia-tgapi --no-create-home --shell /usr/sbin/nologin mewvia-tgapi
+    echo "Bot API build files remain in $build; remove them after verifying installation if space is needed."
+fi
+
+getent group mewvia-downloader >/dev/null || groupadd --system mewvia-downloader
+id mewvia-downloader >/dev/null 2>&1 || useradd --system -g mewvia-downloader --no-create-home --shell /usr/sbin/nologin mewvia-downloader
+install -d -m 0755 /opt/mewvia-downloader
+cp -R app requirements.txt /opt/mewvia-downloader/
+chmod -R a+rX /opt/mewvia-downloader/app
+chmod 0644 /opt/mewvia-downloader/requirements.txt
+(umask 022; python3.12 -m venv /opt/mewvia-downloader/.venv; /opt/mewvia-downloader/.venv/bin/pip install -r requirements.txt)
+write_bot_env > /opt/mewvia-downloader/.env
+chown root:mewvia-downloader /opt/mewvia-downloader/.env
+chmod 0640 /opt/mewvia-downloader/.env
+install -m 0644 deploy/mewvia-downloader.service /etc/systemd/system/
+
+if [[ $API_MODE == install ]]; then
+    install -d -m 0700 /etc/mewvia-downloader
+    printf 'TELEGRAM_API_ID=%s\nTELEGRAM_API_HASH=%s\n' "$TELEGRAM_API_ID" "$TELEGRAM_API_HASH" > /etc/mewvia-downloader/local-api.env
+    install -m 0644 deploy/telegram-bot-api.service /etc/systemd/system/
+    install -d -m 0755 /etc/systemd/system/mewvia-downloader.service.d
+    cat > /etc/systemd/system/mewvia-downloader.service.d/50-local-api.conf <<'EOF'
+[Unit]
+Requires=telegram-bot-api.service
+After=telegram-bot-api.service
+
+[Service]
+SupplementaryGroups=mewvia-tgapi
+EOF
+fi
+unset BOT_TOKEN TELEGRAM_API_HASH
+(cd /opt/mewvia-downloader; .venv/bin/python -c 'from app.config import Settings; Settings()')
+systemctl daemon-reload
+systemctl enable --now mewvia-downloader.service
+systemctl is-active mewvia-downloader.service
+echo 'Check startup with: sudo journalctl -u mewvia-downloader -n 30'
