@@ -217,7 +217,7 @@ class _FilterMessage:
 
 
 @pytest.mark.asyncio
-async def test_url_filter_group_only_accepts_supported_platforms() -> None:
+async def test_url_filter_group_accepts_supported_platforms_and_direct_files() -> None:
     filter_obj = r.ContainsMediaUrlFilter()
 
     supported = await filter_obj(
@@ -229,6 +229,10 @@ async def test_url_filter_group_only_accepts_supported_platforms() -> None:
     assert supported == {
         "extracted_url": "https://www.instagram.com/reel/DeO_JgKIVYt/"
     }
+
+    zip_url = "https://ferrari.serverhive.in/ashkan/lineage-24.0-20261126-UNOFFICIAL-hormoz.zip"
+    for chat_type in (ChatType.GROUP, ChatType.SUPERGROUP):
+        assert await filter_obj(_FilterMessage(zip_url, chat_type)) == {"extracted_url": zip_url}
 
     assert (
         await filter_obj(

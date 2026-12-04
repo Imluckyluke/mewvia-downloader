@@ -132,6 +132,8 @@ def test_search_spotify_returns_empty_on_http_failure(monkeypatch) -> None:
 
     monkeypatch.setattr(ms.urllib.request, "urlopen", _boom)
     assert ms.search_spotify_sync("anything") == []
+    with pytest.raises(OSError, match="offline"):
+        ms.search_spotify_sync("anything", strict=True)
 
 
 def test_search_soundcloud_parses_entries(monkeypatch) -> None:
@@ -172,6 +174,8 @@ def test_search_soundcloud_returns_empty_on_extractor_error(monkeypatch) -> None
     monkeypatch.setattr(ms, "_make_ydl", maker)
 
     assert ms.search_soundcloud_sync("anything") == []
+    with pytest.raises(RuntimeError, match="offline"):
+        ms.search_soundcloud_sync("anything", strict=True)
 
 
 @pytest.mark.parametrize("query", ["", "   "])

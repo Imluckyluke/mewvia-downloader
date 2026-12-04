@@ -9,48 +9,75 @@ from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
+from aiogram.dispatcher.event.bases import UNHANDLED
 from aiogram.enums import ChatType, ParseMode
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.fsm.storage.redis import RedisStorage
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings
 from app.core.logging import get_logger
+from app.db import access
+from app.ui.rich import edit_rich, send_rich, text_blocks
 
 log = get_logger(__name__)
 
 HOME = (
-    "<b>🎬 دانلودر</b>\n\n"
-    "لینک ویدیو، آهنگ، پلی‌لیست یا پست رو بفرست، یا از /dl استفاده کن.\n"
-    "زیر فایل دانلودشده، دکمه‌های آهنگ و متن آهنگ رو بزن.\n"
-    "🎵 /music — جست‌وجوی آهنگ\n"
-    "📝 /lyrics — متن آهنگ\n"
-    "🎙 /shazam — تشخیص آهنگ (در پاسخ به فایل صوتی یا ویدیو)"
+    "<b>⬇️ دانلودر</b>\n"
+    "لینک ویدیو، آهنگ یا پست رو همین‌جا بفرست تا دانلود شروع بشه.\n\n"
+    "برای فایل مستقیم، جست‌وجوی آهنگ یا راهنما از دکمه‌های زیر استفاده کن."
 )
 LYRICS_HELP = "برای دریافت متن آهنگ: <code>/lyrics نام خواننده | نام آهنگ</code>"
 
 
 class AccessMiddleware(BaseMiddleware):
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, factory: async_sessionmaker[AsyncSession] | None = None) -> None:
         self.settings = settings
+        self.factory = factory
 
     async def __call__(self, handler: Callable[..., Awaitable[Any]], event: Any, data: dict) -> Any:
         user = data.get("event_from_user")
         chat = data.get("event_chat")
+        if isinstance(event, Update) and event.my_chat_member is not None:
+            return await handler(event, data)
         if chat is None or user is None:
             return None
+        private = chat.type == ChatType.PRIVATE
+        owner = private and user.id == self.settings.bot_api_owner_id
         if chat.type != ChatType.PRIVATE and (
             not self.settings.allow_groups or chat.type not in (ChatType.GROUP, ChatType.SUPERGROUP)
         ):
             return None
-        if self.settings.allowed_user_ids and (
+        if not owner and self.settings.allowed_user_ids and (
             user.id not in self.settings.allowed_user_ids and not self.settings.is_admin(user.id)
         ):
             return None
-        return await handler(event, data)
+        if self.factory is not None and not owner:
+            async with self.factory() as check:
+                if await access.denied(check, user.id, chat.id, not private):
+                    return None
+        result = await handler(event, data)
+        if (self.factory is not None and result is not UNHANDLED and isinstance(event, Update)
+                and (event.message is not None or event.callback_query is not None) and not user.is_bot):
+            text = event.message.text if event.message else None
+            command = (text or "").split(maxsplit=1)
+            verb = command[0].split("@", 1)[0].lower() if command else ""
+            started = private and verb == "/start"
+            try:
+                async with self.factory.begin() as metrics:
+                    if not private:
+                        await access.record_group(metrics, chat)
+                    await access.record_user(metrics, user, started=started,
+                                             private=private and not started, group=not private)
+                    if not started and not owner:
+                        await access.record_usage(metrics, user.id, chat.id, private=private)
+            except SQLAlchemyError as exc:
+                log.warning("access_metrics_unavailable", error_type=type(exc).__name__)
+        return result
 
 
 class DatabaseMiddleware(BaseMiddleware):
@@ -71,13 +98,23 @@ def build_bot(settings: Settings) -> Bot:
         session = AiohttpSession(api=api, timeout=300)
     else:
         session = AiohttpSession(timeout=300)
-    return Bot(settings.bot_token, session=session, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    bot = Bot(settings.bot_token, session=session, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    bot.rich_private_chat_id = settings.bot_api_owner_id
+    return bot
 
 
-def _home_keyboard(admin: bool) -> InlineKeyboardMarkup:
-    rows = [[InlineKeyboardButton(text="🎵 جست‌وجوی آهنگ", callback_data="msearch:prompt")]]
+def _home_keyboard(admin: bool, *, bot_api_owner: bool = False) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(text="🎬 دانلود رسانه", callback_data="home:media"),
+         InlineKeyboardButton(text="📎 فایل مستقیم", callback_data="home:file")],
+        [InlineKeyboardButton(text="🎵 جست‌وجوی آهنگ", callback_data="msearch:prompt"),
+         InlineKeyboardButton(text="🎙 متن و تشخیص آهنگ", callback_data="home:music")],
+    ]
     if admin:
         rows.append([InlineKeyboardButton(text="مدیریت کوکی اینستاگرام", callback_data="igc:list")])
+    if bot_api_owner:
+        rows.append([InlineKeyboardButton(text="📊 آمار و دسترسی", callback_data="access:home")])
+        rows.append([InlineKeyboardButton(text="⚙️ تنظیم Bot API", callback_data="bot_api:open")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -88,18 +125,40 @@ def _home_router() -> Router:
 
     router = Router(name="standalone_home")
 
+    @router.callback_query(F.data.in_({"home:media", "home:file", "home:music"}), F.message.chat.type == ChatType.PRIVATE)
+    async def guide(query: CallbackQuery, state: FSMContext, settings: Settings) -> None:
+        await query.answer()
+        await state.clear()
+        if not isinstance(query.message, Message):
+            return
+        limit = "۲٬۰۰۰ مگابایت" if settings.uses_local_api else "۵۰ مگابایت"
+        guides = {
+            "home:media": "<b>🎬 دانلود رسانه</b>\n\nلینک ویدیو، آهنگ یا پست رو بفرست؛ نیازی به دستور نیست. زیر فایل، دکمه‌های «آهنگ» و «متن آهنگ» رو می‌بینی.",
+            "home:file": f"<b>📎 فایل مستقیم</b>\n\nلینک مستقیم ZIP و فایل‌های مشابه رو همین‌جا بفرست. اگر لینک پسوند نداره، از این دستور استفاده کن:\n<code>/Dme https://example.com/file</code>\n\nسقف فعلی: <b>{limit}</b> · فقط در پی‌وی",
+            "home:music": "<b>🎙 متن و تشخیص آهنگ</b>\n\nبرای تشخیص، روی یک صوت یا ویدیو ریپلای کن و /shazam بزن.\nبرای متن آهنگ: <code>/lyrics نام خواننده | نام آهنگ</code>",
+        }
+        text = guides[query.data]
+        await edit_rich(query.message, text_blocks(text), text, markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="‹ بازگشت به منو", callback_data=MenuCB(target="home").pack()),
+        ]]))
+
     @router.message(Command("start", "help"), F.chat.type == ChatType.PRIVATE)
     async def home(message: Message, state: FSMContext, settings: Settings) -> None:
         await state.clear()
-        admin = settings.is_admin(message.from_user.id if message.from_user else None)
-        await message.answer(HOME, reply_markup=_home_keyboard(admin))
+        user_id = message.from_user.id if message.from_user else None
+        await send_rich(message, text_blocks(HOME), HOME, markup=_home_keyboard(
+            settings.is_admin(user_id), bot_api_owner=user_id is not None and user_id == settings.bot_api_owner_id,
+        ))
 
     @router.callback_query(MenuCB.filter(F.target.in_({"root", "home", "main", "admin"})))
     async def home_callback(query: CallbackQuery, state: FSMContext, settings: Settings) -> None:
         await query.answer()
         await state.clear()
         if isinstance(query.message, Message) and query.message.chat.type == ChatType.PRIVATE:
-            await query.message.edit_text(HOME, reply_markup=_home_keyboard(settings.is_admin(query.from_user.id)))
+            user_id = query.from_user.id
+            await edit_rich(query.message, text_blocks(HOME), HOME, markup=_home_keyboard(
+                settings.is_admin(user_id), bot_api_owner=user_id == settings.bot_api_owner_id,
+            ))
 
     @router.message(Command("lyrics"), F.chat.type == ChatType.PRIVATE)
     async def lyrics(message: Message, command: CommandObject) -> None:
@@ -121,20 +180,25 @@ def create_dispatcher(
     settings: Settings, session_factory: async_sessionmaker[AsyncSession] | None = None
 ) -> Dispatcher:
     from app.admin.cookies_router import router as cookies_router
+    from app.features.bot_api_settings import router as bot_api_settings_router
+    from app.features.direct_transfer import router as direct_transfer_router
+    from app.features.file_links import router as file_links_router
     from app.features.downloader.music_buttons import router as music_buttons_router
     from app.features.downloader.router import router as downloader_router
     from app.features.music_search.router import router as music_router
+    from app.features.owner_access import router as owner_access_router
     from app.features.shazam.router import router as shazam_router
     from app.middlewares.group_guard import GroupPanelGuardMiddleware
 
     storage = RedisStorage.from_url(settings.redis_url, state_ttl=86400, data_ttl=86400) if settings.redis_url else MemoryStorage()
     dispatcher = Dispatcher(storage=storage, settings=settings)
-    dispatcher.update.outer_middleware(AccessMiddleware(settings))
+    dispatcher.update.outer_middleware(AccessMiddleware(settings, session_factory))
     if session_factory is not None:
         dispatcher.update.outer_middleware(DatabaseMiddleware(session_factory))
     dispatcher.callback_query.outer_middleware(GroupPanelGuardMiddleware())
     # Specific commands and FSM inputs take precedence over URL auto-detection.
     dispatcher.include_routers(
-        _home_router(), cookies_router, music_router, shazam_router, music_buttons_router, downloader_router,
+        _home_router(), bot_api_settings_router, owner_access_router, direct_transfer_router, cookies_router, music_router,
+        shazam_router, music_buttons_router, downloader_router, file_links_router,
     )
     return dispatcher

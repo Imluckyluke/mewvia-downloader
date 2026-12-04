@@ -405,7 +405,8 @@ async def test_video_identifies_once_then_song_and_lyrics_reuse_cached_track(
         "Identified song",
         "Identified artist",
     )
-    bot.send_message.assert_awaited_once()
+    assert bot.send_message.await_count == 2
+    assert "▰▰" in bot.send_message.await_args_list[0].kwargs["text"]
     assert "Identified lyrics" in bot.send_message.await_args.kwargs["text"]
     assert store["tok12345"]["lyrics"] == "Identified lyrics"
 
@@ -460,7 +461,9 @@ async def test_video_lyrics_first_identifies_then_song_does_not_identify_again(
         "Shazam title",
         "Shazam artist",
     )
-    bot.send_message.assert_awaited_once()
+    assert bot.send_message.await_count == 2
+    assert "Lyrics from Shazam" in bot.send_message.await_args_list[0].kwargs["text"]
+    assert "▰▰" in bot.send_message.await_args_list[1].kwargs["text"]
     bot.send_audio.assert_awaited_once()
 
 

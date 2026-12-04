@@ -15,7 +15,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from aiogram import Bot, html
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramNotFound
 from aiogram.types import Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,6 +23,7 @@ from app.core.logging import get_logger
 from app.core.units import fa_digits
 from app.media.progress_gif import get_random_loading_gif
 from app.ui.emoji import EmojiRegistry, get_emoji_registry
+from app.ui.rich import EditRich, allows_rich, payload, text_blocks
 
 if TYPE_CHECKING:
     pass
@@ -35,12 +36,18 @@ def render_progress_bar(percent: int, length: int = 10) -> str:
     p = max(0, min(100, int(percent)))
     filled = round(length * p / 100)
     bar = "▰" * filled + "▱" * (length - filled)
-    return f"[{bar}] {fa_digits(str(p))}%"
+    return f"{bar}  {fa_digits(str(p))}٪"
+
+
+def render_activity_bar(step: int = 0) -> str:
+    """A moving marker, with no implication of a completion percentage."""
+    offset = step % 9
+    return "▱" * offset + "▰▰" + "▱" * (8 - offset)
 
 
 def format_progress_caption(
     stage_title: str,
-    percent: int,
+    percent: int | None,
     registry: EmojiRegistry | None = None,
     detail: str | None = None,
     *,
@@ -53,8 +60,6 @@ def format_progress_caption(
     last. Nothing is rendered below the bar — explanatory one-liners there were
     noise.
     """
-    bar_str = render_progress_bar(percent)
-
     # Avoid double icon or double wrapping if stage_title is already formatted
     if "<" in stage_title and ">" in stage_title:
         title_block = stage_title
@@ -72,13 +77,31 @@ def format_progress_caption(
     if extra_line:
         lines.append(extra_line)
 
-    lines.append(f"<code>{bar_str}</code>")
+    if detail:
+        lines.append(html.quote(detail))
+    if percent is not None:
+        lines.append(f"<code>{render_progress_bar(percent)}</code>")
+    else:
+        lines.append(f"<code>{render_activity_bar()}</code>")
 
     return "\n".join(lines)
 
 
 class ProgressController:
     """Live progress indicator controller for long-running media operations."""
+
+    async def edit_progress_rich(self, text: str) -> None:
+        if not self.is_animation and allows_rich(self.bot, self.chat_id):
+            try:
+                await self.bot(EditRich(chat_id=self.chat_id, message_id=self.message_id,
+                                        rich_message=payload(text_blocks(text))))
+                return
+            except TelegramBadRequest as exc:
+                if "message is not modified" in exc.message.lower():
+                    return
+            except TelegramNotFound:
+                pass
+        await self.edit_text(text)
 
     def __init__(
         self,
@@ -88,14 +111,14 @@ class ProgressController:
         is_animation: bool,
         stage_title: str,
         registry: EmojiRegistry | None = None,
-        auto_tick: bool = True,
+        auto_tick: bool = False,
     ) -> None:
         self.bot = bot
         self.chat_id = chat_id
         self.message_id = message_id
         self.is_animation = is_animation
         self.stage_title = stage_title
-        self.percent = 0 if not auto_tick else 15
+        self.percent: int | None = 15 if auto_tick else None
         self.registry = registry
         self._completed = False
         self._last_edit_time = time.perf_counter()
@@ -139,7 +162,7 @@ class ProgressController:
         initial_stage: str = "در حال پردازش رسانه…",
         session: AsyncSession | None = None,
         replace_msg: Message | None = None,
-        auto_tick: bool = True,
+        auto_tick: bool = False,
     ) -> ProgressController:
         """Instantiate and send a progress indicator (GIF or text) into the chat."""
         registry: EmojiRegistry | None = None
@@ -158,12 +181,14 @@ class ProgressController:
             log.warning("get_random_loading_gif_failed", error=str(exc))
 
         caption = format_progress_caption(
-            initial_stage, percent=(0 if not auto_tick else 15), registry=registry
+            initial_stage, percent=(15 if auto_tick else None), registry=registry
         )
 
         if replace_msg is not None:
             try:
-                await replace_msg.delete()
+                await replace_msg.edit_text(caption, reply_markup=None, parse_mode="HTML")
+                return cls(bot, chat_id, replace_msg.message_id, False, initial_stage,
+                           registry=registry, auto_tick=auto_tick)
             except Exception:
                 pass
 
@@ -178,6 +203,11 @@ class ProgressController:
                     reply_to_message_id=reply_to_id,
                 )
                 if sent_anim and sent_anim.message_id:
+                    if replace_msg is not None:
+                        try:
+                            await replace_msg.delete()
+                        except Exception:
+                            pass
                     return cls(
                         bot=bot,
                         chat_id=chat_id,
@@ -197,6 +227,11 @@ class ProgressController:
             parse_mode="HTML",
             reply_to_message_id=reply_to_id,
         )
+        if sent_msg and replace_msg is not None:
+            try:
+                await replace_msg.delete()
+            except Exception:
+                pass
         msg_id = sent_msg.message_id if sent_msg else 0
         return cls(
             bot=bot,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Annotated
 
@@ -14,6 +15,7 @@ from sqlalchemy import URL
 PUBLIC_API_DOWNLOAD_LIMIT = 20 * 1024 * 1024
 PUBLIC_API_UPLOAD_LIMIT = 50 * 1024 * 1024
 LOCAL_API_FILE_LIMIT = 2_000_000_000
+TRANSFER_TIMEOUT_LIMIT = 3_600
 
 
 class Settings(BaseSettings):
@@ -24,19 +26,31 @@ class Settings(BaseSettings):
     bot_token: str = Field(default="", repr=False)
     bot_username: str = ""
     admin_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
+    bot_api_owner_id: int | None = Field(default=None, gt=0)
     allowed_user_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
     allow_groups: bool = False
     telegram_api_url: str = ""
     redis_url: str = Field(default="", repr=False)
     media_proxy: str = Field(default="", repr=False)
+    leech_blocked_ips: Annotated[list[str], NoDecode] = Field(default_factory=list)
     data_dir: Path = Path("data")
     log_level: str = "INFO"
     log_json: bool = False
     max_concurrent_jobs: int = Field(default=3, ge=1, le=32)
     job_timeout: int = Field(default=180, ge=1, le=1800)
+    media_download_timeout: int = Field(default=TRANSFER_TIMEOUT_LIMIT, ge=120, le=14_400)
     daily_quota: int = Field(default=0, ge=0)
     throttle_seconds: int = Field(default=2, ge=0)
+    direct_download_timeout: int = Field(default=TRANSFER_TIMEOUT_LIMIT, ge=60, le=86_400)
+    direct_upload_timeout: int = Field(default=TRANSFER_TIMEOUT_LIMIT, ge=60, le=86_400)
+    file_link_base_url: str = ""
+    file_link_dir: Path = Path("/var/spool/mewvia-file-links")
     premium_emoji_enabled: bool = False
+
+    @field_validator("media_download_timeout", "direct_download_timeout", "direct_upload_timeout")
+    @classmethod
+    def cap_transfer_timeout(cls, value: int) -> int:
+        return min(value, TRANSFER_TIMEOUT_LIMIT)
 
     @field_validator("admin_ids", "allowed_user_ids", mode="before")
     @classmethod
@@ -44,6 +58,12 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return [part.strip() for part in value.split(",") if part.strip()]
         return value
+
+    @field_validator("leech_blocked_ips", mode="before")
+    @classmethod
+    def parse_blocked_ips(cls, value: list[str] | str) -> list[str]:
+        items = value.split(",") if isinstance(value, str) else value
+        return [str(ip_address(item.strip())) for item in items if item.strip()]
 
     @property
     def tmp_dir(self) -> Path:

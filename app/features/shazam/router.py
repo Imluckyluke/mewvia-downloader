@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.callbacks.shazam import ShazamCB
 from app.config import Settings
 from app.core.errors import ConversionError, MewviaError
+from app.media.user_transfer import GroupFileSizeError, check_transfer_size, size_caption, transfer_scope, upload_limit
 from app.core.logging import get_logger
 from app.core.quota import check_daily_quota
 from app.core.units import human_bytes
@@ -35,7 +36,8 @@ from app.media.shazam import (
 )
 from app.ui.emoji import EmojiRegistry, get_emoji_registry
 from app.ui.progress import ProgressController
-from app.ui.texts import t
+from app.ui.transfer_progress import watch_download
+from app.ui.texts import error_text, t
 
 log = get_logger(__name__)
 
@@ -137,11 +139,11 @@ async def execute_shazam_flow(
                 await status_msg.edit_text(f"❌ {conv_err}")
         except MewviaError as m_err:
             if status_msg is not None:
-                await status_msg.edit_text(f"❌ {m_err}")
+                await status_msg.edit_text(error_text(m_err.code))
         except Exception as exc:
             log.error("shazam_flow_failed", error=str(exc))
             if status_msg is not None:
-                await status_msg.edit_text("❌ متأسفانه در شناسایی موزیک مشکلی رخ داد.")
+                await status_msg.edit_text("❌ شناسایی آهنگ ناموفق بود. بخش واضح‌تری از آهنگ بفرست یا دوباره امتحان کن.")
 
 
 @router.message(Command("shazam", "findsong", "songid"))
@@ -191,7 +193,7 @@ async def view_shazam_lyrics(query: CallbackQuery) -> None:
     track = await get_shazam_session(cb.sid)
     if not track:
         if isinstance(query.message, Message):
-            await query.message.reply("اطلاعات این آهنگ منقضی شده است.")
+            await query.message.reply("اطلاعات این آهنگ منقضی شده؛ دوباره /shazam رو بفرست.")
         return
 
     lyrics = await fetch_lyrics(track.title, track.artist)
@@ -207,6 +209,7 @@ async def view_shazam_lyrics(query: CallbackQuery) -> None:
 
 
 @router.callback_query(ShazamCB.filter(F.action == "dl"))
+@transfer_scope
 async def download_shazam_track(
     query: CallbackQuery,
     bot: Bot,
@@ -227,6 +230,7 @@ async def download_shazam_track(
     await query.answer()
 
     chat_id = query.message.chat.id
+    limit = upload_limit(settings, chat_id)
     reply_to_id = (
         query.message.reply_to_message.message_id
         if query.message.reply_to_message
@@ -263,10 +267,12 @@ async def download_shazam_track(
                     artist=track.artist,
                     thumbnail_url=track.cover_url,
                     work_dir=work_dir,
-                    max_bytes=settings.upload_limit,
+                    max_bytes=limit,
                 )
 
-            downloaded_file = await run_media_job(settings, _do_dl, stage="shazam_download_track")
+            downloaded_file = await watch_download(status_msg, lambda: run_media_job(
+                settings, _do_dl, stage="shazam_download_track"
+            ), "⬇️ دانلود آهنگ")
             file_size = downloaded_file.stat().st_size
 
             registry = await ready_registry()
@@ -275,8 +281,13 @@ async def download_shazam_track(
             lyrics_obj = await fetch_lyrics(track.title, track.artist)
             if lyrics_obj:
                 embed_lyrics_to_mp3(downloaded_file, lyrics_obj)
+            file_size = downloaded_file.stat().st_size
+            check_transfer_size(file_size)
+            if file_size > limit:
+                raise ConversionError("حجم آهنگ بیشتر از سقف ارسال است.")
 
             caption = (
+                f"{size_caption(file_size)}\n"
                 f"{registry.text('music')} <b>{html.quote(track.title)}</b>\n"
                 f"{registry.text('artist')} <b>خواننده:</b> {html.quote(track.artist)}\n"
             )
@@ -326,6 +337,12 @@ async def download_shazam_track(
                 status="success",
             )
 
+        except GroupFileSizeError as exc:
+            if status_msg is not None:
+                await status_msg.edit_text(str(exc))
+        except ConversionError as exc:
+            if status_msg is not None:
+                await status_msg.edit_text(str(exc) if str(exc) != exc.code else error_text(exc.code))
         except Exception as exc:
             log.error("shazam_download_failed", error=str(exc))
             if status_msg is not None:

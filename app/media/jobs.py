@@ -24,6 +24,7 @@ from typing import TypeVar
 from app.config import Settings
 from app.core.errors import ConversionTimeoutError
 from app.core.logging import get_logger
+from app.core.units import fa_digits
 
 log = get_logger(__name__)
 
@@ -55,13 +56,16 @@ async def run_media_job(
     job: Callable[[], Awaitable[T]],
     *,
     stage: str = "media_job",
+    timeout: int | None = None,
 ) -> T:
     """Run ``job`` under the concurrency cap and the global job timeout."""
     limiter = _get_limiter(settings)
-    timeout = max(1, settings.job_timeout)
+    timeout = max(1, settings.job_timeout if timeout is None else timeout)
     async with limiter:
         try:
             return await asyncio.wait_for(job(), timeout=timeout)
         except TimeoutError:
             log.warning("media_job_timeout", stage=stage, timeout=timeout)
-            raise ConversionTimeoutError(f"{stage} timed out after {timeout}s") from None
+            raise ConversionTimeoutError(
+                f"مهلت انجام عملیات ({fa_digits(str(timeout))} ثانیه) تمام شد."
+            ) from None

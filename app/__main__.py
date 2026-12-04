@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+from contextlib import ExitStack
 
-from aiogram.types import BotCommand
+from aiogram.types import BotCommand, BotCommandScopeAllPrivateChats
 from pydantic import ValidationError
 from sqlalchemy import event
 
@@ -13,6 +14,7 @@ from app.bot import build_bot, create_dispatcher
 from app.cache.redis import close_redis, init_redis
 from app.config import get_settings
 from app.core.logging import get_logger, setup_logging
+from app.core.temp_cleanup import download_workspace
 from app.db.base import Base
 from app.db.session import dispose_engine, get_sessionmaker, init_engine
 
@@ -36,9 +38,11 @@ async def main() -> None:
         finally:
             cursor.close()
 
+    workspace = ExitStack()
     try:
         settings.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        settings.tmp_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        removed = workspace.enter_context(download_workspace(settings.tmp_dir))
+        log.info("download_workspace_cleanup", abandoned_directories_removed=removed)
         settings.cookie_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         if settings.redis_url:
             await init_redis(settings).ping()
@@ -51,21 +55,27 @@ async def main() -> None:
 
         settings.bot_username = (await bot.me()).username or ""
         await bot.delete_webhook()
+        commands = [
+            BotCommand(command="start", description="راهنما"),
+            BotCommand(command="dl", description="دانلود با لینک"),
+            BotCommand(command="music", description="جست‌وجوی آهنگ"),
+            BotCommand(command="lyrics", description="متن آهنگ"),
+            BotCommand(command="shazam", description="تشخیص آهنگ"),
+        ]
+        await bot.set_my_commands(commands)
         await bot.set_my_commands(
-            [
-                BotCommand(command="start", description="راهنما"),
-                BotCommand(command="dl", description="دانلود با لینک"),
-                BotCommand(command="music", description="جست‌وجوی آهنگ"),
-                BotCommand(command="lyrics", description="متن آهنگ"),
-                BotCommand(command="shazam", description="تشخیص آهنگ"),
-            ]
+            [*commands, BotCommand(command="dme", description="ارسال فایل از لینک مستقیم")],
+            scope=BotCommandScopeAllPrivateChats(),
         )
         log.info("standalone_downloader_start", username=settings.bot_username)
         await dispatcher.start_polling(bot, allowed_updates=dispatcher.resolve_used_update_types(), close_bot_session=False)
     finally:
-        await bot.session.close()
-        await close_redis()
-        await dispose_engine()
+        try:
+            await bot.session.close()
+            await close_redis()
+            await dispose_engine()
+        finally:
+            workspace.close()
 
 
 if __name__ == "__main__":

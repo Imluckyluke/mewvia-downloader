@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.callbacks import MenuCB, MusicSearchCB
 from app.config import Settings
-from app.core.errors import MewviaError
+from app.core.errors import ConversionError, MewviaError
 from app.core.logging import get_logger
 from app.core.quota import check_daily_quota
 from app.core.units import fa_digits, human_bytes
@@ -25,6 +25,7 @@ from app.features.downloader.action_keyboards import build_audio_actions_kb
 from app.features.registry import Feature, register
 from app.media.downloader import download_audio, download_spotify_track
 from app.media.jobs import run_media_job
+from app.media.user_transfer import check_transfer_size, size_caption, transfer_scope, upload_limit
 from app.media.kinds import MediaKind
 from app.media.lyrics import (
     build_full_lyrics_message,
@@ -43,6 +44,7 @@ from app.middlewares.group_guard import store_panel
 from app.ui.emoji import EmojiRegistry, get_emoji_registry
 from app.ui.kb import KB, inline_button
 from app.ui.progress import ProgressController
+from app.ui.transfer_progress import watch_download
 from app.ui.styles import Style
 from app.ui.texts import error_text, t
 
@@ -279,23 +281,25 @@ async def _execute_search(
     status = await message.reply(f"⏳ <b>در حال جستجوی «{html.quote(query_str)}»…</b>")
     status_msg: Message | None = status if isinstance(status, Message) else None
 
-    # Search Spotify first by default
+    failed_sources = []
     try:
-        tracks = await search_spotify(query_str, limit=5)
+        tracks = await search_spotify(query_str, limit=5, strict=True)
     except Exception as exc:
-        log.warning("spotify_search_failed", query=query_str, error=str(exc))
+        log.warning("spotify_search_failed", error_type=type(exc).__name__)
+        failed_sources.append("اسپاتیفای")
         tracks = []
 
     # If Spotify has no results, immediately fallback to SoundCloud
     active_platform = platform
     if not tracks:
         try:
-            sc_tracks = await search_soundcloud(query_str, limit=5)
+            sc_tracks = await search_soundcloud(query_str, limit=5, strict=True)
             if sc_tracks:
                 tracks = sc_tracks
                 active_platform = "soundcloud"
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning("soundcloud_search_failed", error_type=type(exc).__name__)
+            failed_sources.append("ساندکلاد")
 
     sid = create_search_session_id()
     session_data = {
@@ -314,6 +318,10 @@ async def _execute_search(
     is_group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
     kb = _build_search_kb(sid, active_platform, tracks, registry, is_group=is_group)
     card_text = _render_search_text(query_str, active_platform, tracks, registry)
+    if failed_sources and not tracks:
+        sources = " و ".join(failed_sources)
+        card_text = (f"⚠️ جستجو در {sources} ناموفق بود؛ کمی بعد دوباره امتحان کن."
+                     + ("\nدر منبع دیگر نتیجه‌ای پیدا نشد." if len(failed_sources) == 1 else ""))
 
     res_msg: Message | None = None
     if status_msg:
@@ -359,10 +367,13 @@ async def switch_music_platform(query: CallbackQuery, callback_data: MusicSearch
     else:
         await query.answer("در حال دریافت نتایج…")
         answered = True
-        if target_platform == "soundcloud":
-            tracks = await search_soundcloud(query_str, limit=5)
-        else:
-            tracks = await search_spotify(query_str, limit=5)
+        try:
+            search = search_soundcloud if target_platform == "soundcloud" else search_spotify
+            tracks = await search(query_str, limit=5, strict=True)
+        except Exception as exc:
+            log.warning("music_search_platform_failed", platform=target_platform, error_type=type(exc).__name__)
+            await query.message.reply("⚠️ جستجو در این منبع ناموفق بود؛ کمی بعد دوباره امتحان کن.")
+            return
 
         session_data[cached_key] = [t_item.to_dict() for t_item in tracks]
         session_data["platform"] = target_platform
@@ -396,6 +407,7 @@ async def cancel_music_search(query: CallbackQuery, state: FSMContext) -> None:
 
 
 @router.callback_query(MusicSearchCB.filter(F.action == "select"))
+@transfer_scope
 async def select_and_download_track(
     query: CallbackQuery,
     callback_data: MusicSearchCB,
@@ -420,6 +432,7 @@ async def select_and_download_track(
     track_dict = raw_items[idx - 1]
     track = SearchTrack.from_dict(track_dict)
     user_id = query.from_user.id if query.from_user else 0
+    limit = upload_limit(settings, query.message.chat.id)
 
     if not await check_daily_quota(session, user_id, query):
         return
@@ -467,11 +480,12 @@ async def select_and_download_track(
                         artist=uploader,
                         thumbnail_url=track.thumbnail_url,
                         work_dir=work_dir,
-                        max_bytes=settings.upload_limit,
+                        max_bytes=limit,
                     )
 
-                downloaded_file = await run_media_job(
+                downloaded_file = await watch_download(status_msg, lambda: run_media_job(
                     settings, _do_spotify, stage="download_spotify_track"
+                ), "⬇️ دانلود آهنگ"
                 )
             else:
 
@@ -479,16 +493,18 @@ async def select_and_download_track(
                     return await download_audio(
                         track.url,
                         work_dir,
-                        max_bytes=settings.upload_limit,
+                        max_bytes=limit,
                     )
 
-                downloaded_file = await run_media_job(
+                downloaded_file = await watch_download(status_msg, lambda: run_media_job(
                     settings, _do_soundcloud, stage="download_soundcloud_track"
+                ), "⬇️ دانلود آهنگ"
                 )
 
             file_size = downloaded_file.stat().st_size
-            if file_size > settings.upload_limit:
-                limit_str = human_bytes(settings.upload_limit)
+            check_transfer_size(file_size)
+            if file_size > limit:
+                limit_str = human_bytes(limit)
                 size_str = human_bytes(file_size)
                 if status_msg is not None:
                     await status_msg.edit_text(
@@ -508,8 +524,13 @@ async def select_and_download_track(
             )
             if lyrics:
                 embed_lyrics_to_mp3(downloaded_file, lyrics)
+            file_size = downloaded_file.stat().st_size
+            check_transfer_size(file_size)
+            if file_size > limit:
+                raise ConversionError("حجم فایل بیشتر از سقف ارسال است.")
 
             caption = (
+                f"{size_caption(file_size)}\n"
                 f"{registry.text(p_slot)} <b>{html.quote(track.title)}</b>\n"
                 f"{registry.text('user')} <b>خواننده:</b> {html.quote(track.artist)}\n"
                 f"{registry.text('clock')} <b>مدت زمان:</b> <code>{dur_val}</code>\n\n"

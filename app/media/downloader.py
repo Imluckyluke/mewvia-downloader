@@ -37,10 +37,20 @@ from app.config import get_settings
 from app.core.errors import ConversionError
 from app.core.logging import get_logger
 from app.core.units import human_duration
+from app.media.user_transfer import GroupFileSizeError, check_transfer_size, group_size_limited
+from app.ui.transfer_progress import report_download
 
 log = get_logger(__name__)
 
 _ytdlp_init_lock = threading.Lock()
+
+
+class _GroupDownloadLogger:
+    def debug(self, text: str) -> None:
+        if "file is larger than max-filesize" in text.lower():
+            raise GroupFileSizeError()
+
+    warning = error = debug
 
 
 def _make_ydl(opts: dict[str, Any]) -> yt_dlp.YoutubeDL:
@@ -370,6 +380,17 @@ def _build_ytdlp_opts(
         opts["postprocessors"] = postprocessors
     if max_filesize:
         opts["max_filesize"] = max_filesize
+        if group_size_limited():
+            opts["logger"] = _GroupDownloadLogger()
+    if download:
+        def size_hook(state: dict[str, Any]) -> None:
+            size = state.get("total_bytes") or state.get("downloaded_bytes")
+            if isinstance(size, int):
+                check_transfer_size(size)
+            done, total = state.get("downloaded_bytes"), state.get("total_bytes")
+            if isinstance(done, int) and done >= 0:
+                report_download(done, total if isinstance(total, int) and total >= max(1, done) else None)
+        opts["progress_hooks"] = [size_hook]
 
     return opts
 
@@ -487,6 +508,8 @@ def _download_spotify_track_sync(
     mp3_file: Path | None = None
     try:
         mp3_file = _download_audio_sync(sc_query, work_dir, max_bytes=max_bytes, ignore_errors=True)
+    except GroupFileSizeError:
+        raise
     except Exception as sc_exc:
         log.debug("spotify_sc_primary_failed", query=sc_query, error=str(sc_exc)[:150])
 
@@ -494,6 +517,8 @@ def _download_spotify_track_sync(
     if not mp3_file or not mp3_file.is_file():
         try:
             mp3_file = _download_audio_sync(yt_query, work_dir, max_bytes=max_bytes)
+        except GroupFileSizeError:
+            raise
         except Exception as yt_exc:
             log.warning(
                 "spotify_yt_fallback_failed",
@@ -507,6 +532,8 @@ def _download_spotify_track_sync(
             mp3_file = _download_audio_sync(
                 f"scsearch5:{title}", work_dir, max_bytes=max_bytes, ignore_errors=True
             )
+        except GroupFileSizeError:
+            raise
         except Exception as t_exc:
             log.warning("spotify_title_fallback_failed", title=title, error=str(t_exc)[:150])
 
@@ -995,6 +1022,8 @@ def _download_video_sync(
     try:
         with _make_ydl(opts) as ydl:
             ydl.download([url])
+    except ConversionError:
+        raise
     except Exception as exc:
         is_tiktok = any(k in url.lower() for k in ("tiktok.com", "vm.tiktok", "vt.tiktok"))
         if is_tiktok:
@@ -1015,6 +1044,8 @@ def _download_video_sync(
             try:
                 with _make_ydl(opts_no_cookie) as ydl_retry:
                     ydl_retry.download([url])
+            except GroupFileSizeError:
+                raise
             except Exception as retry_exc:
                 retry_err = str(retry_exc).lower()
                 if (
@@ -1026,7 +1057,7 @@ def _download_video_sync(
                         "⚠️ اینستاگرام برای مشاهده این پست نیاز به لاگین دارد.\n\n"
                         "علت: این پست احتمالاً در یک پیج خصوصی (Private) قرار دارد."
                     ) from retry_exc
-                raise ConversionError(f"خطا در دانلود ویدیو: {str(retry_exc)[:150]}") from retry_exc
+                raise ConversionError("دانلود ویدیو پس از تلاش دوباره هم ناموفق بود؛ علت دقیق مشخص نیست.") from retry_exc
         else:
             if "login" in err_str or "empty media" in err_str or "redirect to login" in err_str:
                 if is_tiktok:
@@ -1123,6 +1154,8 @@ def _download_gallery_sync(
     url: str,
     work_dir: Path,
     cookie_file: str | None = None,
+    timeout: int = 1500,
+    max_bytes: int | None = None,
 ) -> list[Path]:
     """Download images/galleries using gallery-dl CLI."""
     if "instagram.com" in url:
@@ -1137,7 +1170,11 @@ def _download_gallery_sync(
         "--dest",
         str(dest_dir),
         "--no-mtime",
+        "-o",
+        "downloader.http.timeout=90",
     ]
+    if max_bytes is not None:
+        cmd.extend(["-o", f"downloader.http.filesize-max={max_bytes}"])
     if proxy := get_settings().media_proxy:
         cmd.extend(["--proxy", proxy])
 
@@ -1164,11 +1201,17 @@ def _download_gallery_sync(
         proc = subprocess.run(
             cmd,
             capture_output=True,
-            timeout=60,
+            timeout=timeout,
             check=False,
         )
     except subprocess.TimeoutExpired:
-        raise ConversionError("دانلود گالری به دلیل اتمام زمان متوقف شد.") from None
+        raise ConversionError("مهلت دانلود گالری تموم شد؛ سرور مبدأ خیلی کند بود یا پاسخ نداد.") from None
+
+    if max_bytes and group_size_limited() and any(
+        b"file size larger than allowed maximum" in output.lower()
+        for output in (proc.stderr, proc.stdout)
+    ):
+        raise GroupFileSizeError()
 
     # Collect downloaded image, animation and video files, ensuring iOS
     # compatibility for videos. Snapshot the inputs first: the converter writes
@@ -1430,6 +1473,7 @@ async def download_gallery(
     url: str,
     work_dir: Path,
     cookie_file: str | None = None,
+    *, timeout: int = 1500, max_bytes: int | None = None,
 ) -> list[Path]:
     """Async wrapper for gallery downloading."""
-    return await asyncio.to_thread(_download_gallery_sync, url, work_dir, cookie_file)
+    return await asyncio.to_thread(_download_gallery_sync, url, work_dir, cookie_file, timeout, max_bytes)

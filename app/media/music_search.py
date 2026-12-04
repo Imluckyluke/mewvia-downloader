@@ -111,7 +111,7 @@ def _get_spotify_token_sync() -> str:
     raise RuntimeError("could not bootstrap anonymous spotify token")
 
 
-def search_spotify_sync(query: str, limit: int = 5) -> list[SearchTrack]:
+def search_spotify_sync(query: str, limit: int = 5, *, strict: bool = False) -> list[SearchTrack]:
     """Search tracks directly on Spotify via GraphQL pathfinder query."""
     clean_query = query.strip()
     if not clean_query:
@@ -157,8 +157,12 @@ def search_spotify_sync(query: str, limit: int = 5) -> list[SearchTrack]:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
     except Exception as exc:
         log.warning("spotify_search_request_failed", query=clean_query, error=str(exc))
+        if strict:
+            raise
         return []
 
+    if strict and data.get("errors") and not data.get("data"):
+        raise RuntimeError("Spotify search returned an error")
     items = data.get("data", {}).get("searchV2", {}).get("tracksV2", {}).get("items", [])
 
     results: list[SearchTrack] = []
@@ -202,7 +206,7 @@ def search_spotify_sync(query: str, limit: int = 5) -> list[SearchTrack]:
     return results
 
 
-def search_soundcloud_sync(query: str, limit: int = 5) -> list[SearchTrack]:
+def search_soundcloud_sync(query: str, limit: int = 5, *, strict: bool = False) -> list[SearchTrack]:
     """Search tracks on SoundCloud using yt-dlp scsearch extractor."""
     clean_query = query.strip()
     if not clean_query:
@@ -210,13 +214,15 @@ def search_soundcloud_sync(query: str, limit: int = 5) -> list[SearchTrack]:
 
     opts = _build_ytdlp_opts(download=False, platform_key="soundcloud")
     opts["extract_flat"] = "in_playlist"
-    opts["ignoreerrors"] = True
+    opts["ignoreerrors"] = not strict
 
     try:
         with _make_ydl(opts) as ydl:
             res = ydl.extract_info(f"scsearch{limit}:{clean_query}", download=False)
     except Exception as exc:
         log.warning("soundcloud_search_failed", query=clean_query, error=str(exc))
+        if strict:
+            raise
         return []
 
     entries = (res or {}).get("entries") or []
@@ -254,14 +260,14 @@ def search_soundcloud_sync(query: str, limit: int = 5) -> list[SearchTrack]:
     return results
 
 
-async def search_spotify(query: str, limit: int = 5) -> list[SearchTrack]:
+async def search_spotify(query: str, limit: int = 5, *, strict: bool = False) -> list[SearchTrack]:
     """Async wrapper for Spotify search."""
-    return await asyncio.to_thread(search_spotify_sync, query, limit)
+    return await asyncio.to_thread(search_spotify_sync, query, limit, strict=strict)
 
 
-async def search_soundcloud(query: str, limit: int = 5) -> list[SearchTrack]:
+async def search_soundcloud(query: str, limit: int = 5, *, strict: bool = False) -> list[SearchTrack]:
     """Async wrapper for SoundCloud search."""
-    return await asyncio.to_thread(search_soundcloud_sync, query, limit)
+    return await asyncio.to_thread(search_soundcloud_sync, query, limit, strict=strict)
 
 
 def create_search_session_id() -> str:

@@ -6,10 +6,12 @@ import asyncio
 import tempfile
 import time
 from collections import OrderedDict
+from contextlib import suppress
 from pathlib import Path
 from typing import Literal
 
 from aiogram import Bot, Router, html
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters.callback_data import CallbackData
 from aiogram.types import (
     CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyParameters,
@@ -18,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
 from app.core.errors import ConversionError, MediaError
+from app.media.user_transfer import check_transfer_size, size_caption, transfer_scope, upload_limit
 from app.core.logging import get_logger
 from app.core.quota import check_daily_quota
 from app.db.repo import ConversionRepo
@@ -29,6 +32,8 @@ from app.media.jobs import run_media_job
 from app.media.lyrics import build_full_lyrics_message, fetch_lyrics
 from app.media.shazam import ShazamTrack, identify_music_from_file
 from app.ui.emoji import EmojiRegistry
+from app.ui.progress import render_activity_bar
+from app.ui.transfer_progress import watch_download
 
 router = Router(name="download_music_buttons")
 log = get_logger(__name__)
@@ -116,6 +121,7 @@ async def _recognize(bot: Bot, file_id: str, file_size: int, token: str, setting
 
 
 @router.callback_query(MusicFileCB.filter())
+@transfer_scope
 async def handle_music_action(
     query: CallbackQuery, callback_data: MusicFileCB, bot: Bot,
     session: AsyncSession, settings: Settings,
@@ -133,6 +139,7 @@ async def handle_music_action(
     media = message.audio if ctx["kind"] == "audio" else message.video
     file_id = media.file_id if media else ctx.get("file_id", "")
     file_size = (media.file_size or 0) if media else ctx.get("file_size", 0)
+    limit = upload_limit(settings, message.chat.id)
     target_id = ctx.get("reply_to") or message.message_id
     reply = {
         "chat_id": message.chat.id,
@@ -148,7 +155,10 @@ async def handle_music_action(
             return
         await query.answer("⏳ در حال آماده‌سازی…")
         if action == "song" and ctx["kind"] == "audio" and media:
-            await bot.send_audio(audio=file_id, **reply)
+            check_transfer_size(file_size)
+            if file_size > limit:
+                raise ConversionError("حجم آهنگ بیشتر از سقف ارسال است.")
+            await bot.send_audio(audio=file_id, caption=size_caption(file_size), **reply)
             return
 
         title, artist = ctx["title"], ctx["artist"]
@@ -179,19 +189,28 @@ async def handle_music_action(
 
         await session.commit()
 
+        status = await bot.send_message(text=f"<b>⬇️ دانلود آهنگ</b>\n<code>{render_activity_bar()}</code>", **reply)
+
         async def send_song() -> int:
             settings.tmp_dir.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=settings.tmp_dir) as folder:
-                audio = await download_spotify_track(title, artist, track.cover_url, Path(folder), settings.upload_limit)
+                audio = await watch_download(status, lambda: download_spotify_track(
+                    title, artist, track.cover_url, Path(folder), limit,
+                ), "⬇️ دانلود آهنگ")
                 size = audio.stat().st_size
-                if size > settings.upload_limit:
+                check_transfer_size(size)
+                if size > limit:
                     raise ConversionError("حجم آهنگ بیشتر از سقف ارسال تلگرام است.")
                 await bot.send_audio(
-                    audio=FSInputFile(audio), title=title[:64], performer=artist[:64], **reply,
+                    audio=FSInputFile(audio), title=title[:64], performer=artist[:64], caption=size_caption(size), **reply,
                 )
                 return size
 
-        size = await run_media_job(settings, send_song, stage="download_music_song")
+        try:
+            size = await run_media_job(settings, send_song, stage="download_music_song")
+        finally:
+            with suppress(TelegramAPIError):
+                await status.delete()
         await ConversionRepo(session).log_conversion(
             telegram_id=query.from_user.id, source_kind="url", target_id="dl_music", out_bytes=size,
         )

@@ -22,6 +22,7 @@ from typing import Any
 
 from aiogram import Bot, F, Router, html
 from aiogram.enums import ChatType
+from aiogram.exceptions import TelegramAPIError, TelegramNetworkError, TelegramRetryAfter
 from aiogram.filters import BaseFilter, Command, CommandObject, StateFilter
 from aiogram.types import (
     CallbackQuery,
@@ -40,6 +41,7 @@ from app.core.logging import get_logger
 from app.core.quota import check_daily_quota
 from app.core.units import fa_digits, human_bytes
 from app.db.repo import ConversionRepo, InstagramCookieRepo
+from app.features.direct_transfer import is_bare_file_url, transfer_file
 from app.features.downloader.action_keyboards import build_photo_actions_kb
 from app.features.downloader.music_buttons import music_keyboard, prepare_preview
 from app.features.registry import Feature, register
@@ -66,16 +68,30 @@ from app.media.lyrics import (
     fetch_lyrics,
 )
 from app.media.probe import probe
+from app.media.user_transfer import GROUP_LIMIT_TEXT, GroupFileSizeError, check_transfer_size, size_caption, transfer_scope, upload_limit
 from app.middlewares.group_guard import store_panel
 from app.ui.emoji import EmojiRegistry, get_emoji_registry
 from app.ui.kb import KB, inline_button
-from app.ui.progress import ProgressController, render_progress_bar
+from app.ui.progress import ProgressController, render_activity_bar, render_progress_bar
+from app.ui.rich import send_rich, text_blocks
 from app.ui.styles import Style
 from app.ui.texts import error_text, t
+from app.ui.transfer_progress import TransferProgress, watch_download
 
 log = get_logger(__name__)
 
 router = Router(name="downloader")
+
+
+def _gallery_downloaded_bytes(folder: Path) -> int:
+    size = 0
+    for path in folder.rglob("*"):
+        try:
+            if path.is_file():
+                size += path.stat().st_size
+        except FileNotFoundError:
+            continue  # gallery-dl renames completed partial files.
+    return size
 
 
 def _add_to_zip(zip_path: Path, file_path: Path, arcname: str) -> None:
@@ -163,6 +179,7 @@ async def _perform_download(
     platform_key = str(ctx.get("platform_key", "other"))
     title = str(ctx.get("title", "media"))
     start_time = time.perf_counter()
+    limit = upload_limit(settings, chat_id)
 
     settings.tmp_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=settings.tmp_dir) as tmp_dir:
@@ -201,15 +218,19 @@ async def _perform_download(
                         url,
                         work_dir,
                         max_height=max_h,
-                        max_bytes=settings.upload_limit,
+                        max_bytes=limit,
                         cookie_file=cookie_file_str,
                     )
 
-                downloaded_file = await run_media_job(settings, _do_video, stage="download_video")
+                downloaded_file = await watch_download(status_msg, lambda: run_media_job(
+                    settings, _do_video, stage="download_video", timeout=settings.media_download_timeout,
+                ), "⬇️ دانلود ویدیو"
+                )
                 file_size = downloaded_file.stat().st_size
+                check_transfer_size(file_size)
 
-                if file_size > settings.upload_limit:
-                    limit_str = human_bytes(settings.upload_limit)
+                if file_size > limit:
+                    limit_str = human_bytes(limit)
                     size_str = human_bytes(file_size)
                     err_msg = f"❌ حجم ویدیو ({size_str}) بیشتر از سقف مجاز ({limit_str}) است."
                     await _notify_error(
@@ -221,7 +242,7 @@ async def _perform_download(
                     )
                     return
 
-                caption_lines = []
+                caption_lines = [size_caption(file_size)]
                 if title:
                     caption_lines.append(f"{registry.text('video')} <b>{html.quote(title)}</b>")
                 caption_lines.append(
@@ -243,6 +264,7 @@ async def _perform_download(
                 video_kb = await music_keyboard(
                     chat_id, user_id, "video", preview=await prepare_preview(downloaded_file, work_dir, settings),
                 )
+                await _edit_status(status_msg, f"<b>⬆️ ارسال ویدیو</b>\n<code>{render_activity_bar()}</code>\nدر حال ارسال به تلگرام…")
                 sent_video = await bot.send_video(
                     chat_id=chat_id,
                     video=FSInputFile(downloaded_file),
@@ -273,15 +295,19 @@ async def _perform_download(
                     return await download_audio(
                         url,
                         work_dir,
-                        max_bytes=settings.upload_limit,
+                        max_bytes=limit,
                         cookie_file=cookie_file_str,
                     )
 
-                downloaded_file = await run_media_job(settings, _do_audio, stage="download_audio")
+                downloaded_file = await watch_download(status_msg, lambda: run_media_job(
+                    settings, _do_audio, stage="download_audio", timeout=settings.media_download_timeout,
+                ), "⬇️ دانلود صدا"
+                )
                 file_size = downloaded_file.stat().st_size
+                check_transfer_size(file_size)
 
-                if file_size > settings.upload_limit:
-                    limit_str = human_bytes(settings.upload_limit)
+                if file_size > limit:
+                    limit_str = human_bytes(limit)
                     size_str = human_bytes(file_size)
                     err_msg = (
                         f"{registry.text('error')} حجم فایل صوتی ({size_str}) "
@@ -306,8 +332,12 @@ async def _perform_download(
                 lyrics = await fetch_lyrics(title, str(uploader), duration_seconds=dur_int)
                 if lyrics:
                     embed_lyrics_to_mp3(downloaded_file, lyrics)
+                file_size = downloaded_file.stat().st_size
+                check_transfer_size(file_size)
+                if file_size > limit:
+                    raise ConversionError("حجم فایل بیشتر از سقف ارسال است.")
 
-                audio_caption_lines = []
+                audio_caption_lines = [size_caption(file_size)]
                 if title:
                     audio_caption_lines.append(
                         f"{registry.text('audio')} <b>{html.quote(title)}</b>"
@@ -322,6 +352,7 @@ async def _perform_download(
                 caption = "\n\n".join(audio_caption_lines)
 
                 audio_kb = await music_keyboard(chat_id, user_id, "audio", title=title, artist=str(uploader), lyrics=lyrics or "")
+                await _edit_status(status_msg, f"<b>⬆️ ارسال آهنگ</b>\n<code>{render_activity_bar()}</code>\nدر حال ارسال به تلگرام…")
                 sent_audio = await bot.send_audio(
                     chat_id=chat_id,
                     audio=FSInputFile(downloaded_file),
@@ -345,27 +376,43 @@ async def _perform_download(
                     )
 
             elif action == "gallery":
+                await _edit_status(status_msg, "<b>⏳ آماده‌سازی گالری</b>\nمنتظر شروع دانلود…")
 
                 async def _do_gallery() -> list[Path]:
-                    return await download_gallery(
-                        url,
-                        work_dir,
-                        cookie_file=cookie_file_str,
-                    )
+                    await _edit_status(status_msg, f"<b>⬇️ دانلود گالری</b>\n<code>{render_activity_bar()}</code>\nدر حال دریافت فایل‌ها از مبدأ…")
 
-                gallery_files = await run_media_job(settings, _do_gallery, stage="download_gallery")
+                    async def fetch() -> list[Path]:
+                        return await download_gallery(
+                            url, work_dir, cookie_file=cookie_file_str,
+                            timeout=settings.media_download_timeout - 30, max_bytes=limit,
+                        )
+
+                    if status_msg is None:
+                        return await fetch()
+                    async with TransferProgress(
+                        status_msg, "⬇️ دانلود گالری", sample=lambda: _gallery_downloaded_bytes(work_dir / "gallery"),
+                    ):
+                        return await fetch()
+
+                gallery_files = await run_media_job(
+                    settings, _do_gallery, stage="download_gallery", timeout=settings.media_download_timeout,
+                )
                 if not gallery_files:
                     raise ConversionError("هیچ عکسی برای دانلود یافت نشد.")
 
-                file_size = sum(f.stat().st_size for f in gallery_files)
-                valid_gallery = [
-                    f for f in gallery_files if f.stat().st_size <= settings.upload_limit
-                ]
+                gallery_sizes = {f: f.stat().st_size for f in gallery_files}
+                if chat_id < 0 and any(size > limit for size in gallery_sizes.values()):
+                    raise GroupFileSizeError()
+                file_size = sum(gallery_sizes.values())
+                valid_gallery = [f for f in gallery_files if gallery_sizes[f] <= limit]
                 if not valid_gallery:
-                    limit_str = human_bytes(settings.upload_limit)
+                    limit_str = human_bytes(limit)
                     raise ConversionError(f"حجم فایل‌های گالری بیش از حد مجاز ({limit_str}) است.")
                 gallery_files = valid_gallery
-                gallery_caption_lines = []
+                upload_size = sum(gallery_sizes[f] for f in gallery_files)
+                for path in gallery_files:
+                    check_transfer_size(gallery_sizes[path])
+                gallery_caption_lines = [f"حجم کل فایل‌های گالری: <code>{human_bytes(upload_size)}</code>"]
                 if title:
                     gallery_caption_lines.append(
                         f"{registry.text('photo')} <b>{html.quote(title)}</b>"
@@ -374,8 +421,19 @@ async def _perform_download(
                     f"دانلود شده با @{settings.bot_username} {registry.text('paw')}"
                 )
                 gallery_caption = "\n\n".join(gallery_caption_lines)
+                total = len(gallery_files)
+
+                async def show_gallery_upload(done: int) -> None:
+                    sent_size = sum(gallery_sizes[f] for f in gallery_files[:done])
+                    await _edit_status(status_msg, (
+                        "<b>⬆️ ارسال گالری</b>\n"
+                        f"<code>{render_progress_bar(done * 100 // total)}</code>\n"
+                        f"{fa_digits(str(done))} از {fa_digits(str(total))} فایل تحویل تلگرام شد.\n"
+                        f"حجم: <code>{human_bytes(sent_size)} / {human_bytes(upload_size)}</code>"
+                    ))
 
                 if len(gallery_files) == 1:
+                    await show_gallery_upload(0)
                     single_file = gallery_files[0]
                     if _is_video_file(single_file):
                         v_w = None
@@ -436,10 +494,13 @@ async def _perform_download(
                             )
                 else:
                     for chunk_idx in range(0, len(gallery_files), 10):
+                        await show_gallery_upload(chunk_idx)
                         chunk = gallery_files[chunk_idx : chunk_idx + 10]
                         media_group: list[Any] = []
                         for i, p in enumerate(chunk):
-                            cap = gallery_caption[:1024] if chunk_idx == 0 and i == 0 else None
+                            cap = size_caption(gallery_sizes[p])
+                            if chunk_idx == 0 and i == 0:
+                                cap = f"{cap}\n\n{gallery_caption}"[:1024]
                             if _is_video_file(p):
                                 v_w = None
                                 v_h = None
@@ -481,6 +542,7 @@ async def _perform_download(
                                 await bot.send_video(
                                     chat_id=chat_id,
                                     video=FSInputFile(single_item),
+                                    caption=size_caption(gallery_sizes[single_item]),
                                     width=v_w,
                                     height=v_h,
                                     duration=v_dur,
@@ -495,6 +557,7 @@ async def _perform_download(
                                 await bot.send_photo(
                                     chat_id=chat_id,
                                     photo=FSInputFile(single_item),
+                                    caption=size_caption(gallery_sizes[single_item]),
                                     reply_to_message_id=reply_to_id,
                                 )
                         else:
@@ -535,11 +598,12 @@ async def _perform_download(
                         artist=str(uploader),
                         thumbnail_url=thumb_url,
                         work_dir=work_dir,
-                        max_bytes=settings.upload_limit,
+                        max_bytes=limit,
                     )
 
-                downloaded_file = await run_media_job(
-                    settings, _do_spotify, stage="download_spotify"
+                downloaded_file = await watch_download(status_msg, lambda: run_media_job(
+                    settings, _do_spotify, stage="download_spotify", timeout=settings.media_download_timeout,
+                ), "⬇️ دانلود آهنگ"
                 )
                 file_size = downloaded_file.stat().st_size
 
@@ -548,12 +612,19 @@ async def _perform_download(
                 if lyrics:
                     embed_lyrics_to_mp3(downloaded_file, lyrics)
 
+                file_size = downloaded_file.stat().st_size
+                check_transfer_size(file_size)
+                if file_size > limit:
+                    raise ConversionError("حجم فایل بیشتر از سقف ارسال است.")
+
                 caption = (
+                    f"{size_caption(file_size)}\n"
                     f"{registry.text('spotify')} <b>{html.quote(title)}</b>\n"
                     f"{registry.text('user')} <b>خواننده:</b> {html.quote(str(uploader))}\n\n"
                     f"دانلود شده با @{settings.bot_username} {registry.text('paw')}"
                 )
                 audio_kb = await music_keyboard(chat_id, user_id, "audio", title=title, artist=str(uploader), lyrics=lyrics or "")
+                await _edit_status(status_msg, f"<b>⬆️ ارسال آهنگ</b>\n<code>{render_activity_bar()}</code>\nدر حال ارسال به تلگرام…")
                 sent_audio = await bot.send_audio(
                     chat_id=chat_id,
                     audio=FSInputFile(downloaded_file),
@@ -606,7 +677,7 @@ async def _perform_download(
 
                     async with sem:
                         try:
-                            item_timeout = min(60, settings.job_timeout)
+                            item_timeout = settings.media_download_timeout
                             if platform_key == "spotify":
                                 p = await asyncio.wait_for(
                                     download_spotify_track(
@@ -614,7 +685,7 @@ async def _perform_download(
                                         artist=it_artist,
                                         thumbnail_url=ctx.get("thumbnail_url"),
                                         work_dir=track_dir,
-                                        max_bytes=settings.upload_limit,
+                                        max_bytes=limit,
                                     ),
                                     timeout=item_timeout,
                                 )
@@ -625,7 +696,7 @@ async def _perform_download(
                                         download_video(
                                             it_url,
                                             track_dir,
-                                            max_bytes=settings.upload_limit,
+                                            max_bytes=limit,
                                         ),
                                         timeout=item_timeout,
                                     )
@@ -637,20 +708,24 @@ async def _perform_download(
                                             download_audio(
                                                 it_url,
                                                 track_dir,
-                                                max_bytes=settings.upload_limit,
+                                                max_bytes=limit,
                                             ),
                                             timeout=item_timeout,
                                         )
+                                    except GroupFileSizeError:
+                                        raise
                                     except Exception:
                                         p = await asyncio.wait_for(
                                             download_video(
                                                 it_url,
                                                 track_dir,
-                                                max_bytes=settings.upload_limit,
+                                                max_bytes=limit,
                                             ),
                                             timeout=item_timeout,
                                         )
                                     return idx, it, p
+                        except GroupFileSizeError:
+                            return idx, {**it, "group_size_blocked": True}, None
                         except Exception as exc:
                             log.warning(
                                 "parallel_track_dl_failed", idx=idx, title=it_title, error=str(exc)
@@ -664,14 +739,20 @@ async def _perform_download(
                 ]
 
                 last_edit_time = 0.0
+                group_size_blocked = False
                 # Stream results as workers finish
                 for fut in asyncio.as_completed(tasks):
                     idx, it, file_path = await fut
+                    group_size_blocked |= bool(it.get("group_size_blocked"))
                     it_title = str(it.get("title") or f"Track {idx}")
                     it_artist = str(it.get("artist") or it.get("uploader") or "")
 
                     if file_path and file_path.is_file():
                         f_size = file_path.stat().st_size
+                        if f_size > limit:
+                            group_size_blocked |= chat_id < 0
+                            continue
+                        check_transfer_size(f_size)
                         total_bytes += f_size
                         sent_count += 1
 
@@ -682,7 +763,7 @@ async def _perform_download(
                             try:
                                 if action == "pl_video_all":
                                     caption_v = (
-                                        f"{registry.text('video')} <b>{html.quote(it_title)}</b>"
+                                        f"{size_caption(f_size)}\n{registry.text('video')} <b>{html.quote(it_title)}</b>"
                                     )
                                     v_w = None
                                     v_h = None
@@ -714,6 +795,7 @@ async def _perform_download(
                                     await bot.send_audio(
                                         chat_id=chat_id,
                                         audio=FSInputFile(file_path),
+                                        caption=size_caption(f_size),
                                         title=it_title[:64],
                                         performer=it_artist[:64],
                                         reply_to_message_id=reply_to_id,
@@ -762,6 +844,8 @@ async def _perform_download(
                             pass
 
                 if sent_count == 0:
+                    if group_size_blocked:
+                        raise GroupFileSizeError()
                     if status_msg is not None:
                         err_pl_text = (
                             f"{registry.text('error')} "
@@ -775,13 +859,16 @@ async def _perform_download(
                 if is_zip and zip_path.is_file() and zip_path.stat().st_size > 0:
                     zip_size = zip_path.stat().st_size
                     total_bytes = zip_size
-                    if zip_size > settings.upload_limit:
-                        limit_str = human_bytes(settings.upload_limit)
+                    if zip_size > limit:
+                        if chat_id < 0:
+                            raise GroupFileSizeError()
+                        limit_str = human_bytes(limit)
                         raise ConversionError(
                             "❌ حجم فایل ZIP آلبوم "
                             f"({human_bytes(zip_size)}) بیشتر از سقف مجاز ({limit_str}) است.\n"
                             "لطفاً گزینه «ارسال دونه‌دونه ترک‌ها (MP3)» را انتخاب کنید."
                         )
+                    check_transfer_size(zip_size)
                     caption = (
                         f"{registry.text('zip')} <b>آلبوم کامل: {html.quote(title)}</b>\n\n"
                         f"{registry.text('bullet')} تعداد: "
@@ -797,6 +884,9 @@ async def _perform_download(
                     )
 
                 file_size = total_bytes
+                if group_size_blocked:
+                    await _notify_error(status_msg, GROUP_LIMIT_TEXT, bot=bot, chat_id=chat_id, fallback_msg=fallback_msg)
+                    status_msg = None
                 if status_msg is not None:
                     done_text = (
                         f"{registry.text('ok')} <b>دانلود آلبوم / پلی‌لیست به پایان رسید!</b>\n\n"
@@ -851,8 +941,15 @@ async def _perform_download(
                 from app.admin.cookies_router import sync_active_cookie_to_disk
 
                 await sync_active_cookie_to_disk(session)
-            log.error("downloader_error", url=url, error=str(exc))
-            err = "❌ خطا در دانلود رسانه. ممکن است لینک منقضی یا نامعتبر باشد."
+            log.error("downloader_error", error_type=type(exc).__name__)
+            if isinstance(exc, TelegramRetryAfter):
+                err = "❌ ارسال انجام نشد؛ تلگرام موقتاً ارسال‌ها رو محدود کرده. کمی بعد امتحان کن."
+            elif isinstance(exc, TelegramNetworkError):
+                err = "❌ ارتباط ربات با سرویس تلگرام قطع شد یا برقرار نشد."
+            elif isinstance(exc, TelegramAPIError):
+                err = "❌ تلگرام درخواست ربات برای ارسال رسانه رو نپذیرفت."
+            else:
+                err = "❌ آماده‌سازی رسانه ناموفق بود. علت دقیق مشخص نیست؛ دوباره امتحان کن."
             await _notify_error(
                 status_msg,
                 err,
@@ -862,6 +959,7 @@ async def _perform_download(
             )
 
 
+@transfer_scope
 async def _handle_url_input(
     message: Message,
     url: str,
@@ -871,7 +969,8 @@ async def _handle_url_input(
 ) -> None:
     """Analyze the given URL and present options for YouTube/Playlists or auto-download directly."""
     registry = await ready_registry()
-    status = await message.reply("⏳ <b>در حال دریافت اطلاعات لینک…</b>")
+    text = f"⏳ <b>در حال دریافت اطلاعات لینک…</b>\n<code>{render_activity_bar()}</code>"
+    status = await send_rich(message, text_blocks(text), text, reply=True)
     status_msg: Message | None = status if isinstance(status, Message) else None
 
     cookie_file_str: str | None = None
@@ -896,11 +995,9 @@ async def _handle_url_input(
         await _notify_error(status_msg, err, bot=bot, chat_id=message.chat.id, fallback_msg=message)
         return
     except Exception as exc:
-        log.warning("downloader_probe_error", url=url, error=str(exc))
-        err = (
-            "❌ نتوانستم اطلاعات این لینک را دریافت کنم.\n"
-            "ممکن است لینک خصوصی باشد، یا این سایت پشتیبانی نشود."
-        )
+        log.warning("downloader_probe_error", error_type=type(exc).__name__)
+        err = ("❌ مهلت دریافت اطلاعات لینک تمام شد." if isinstance(exc, TimeoutError)
+               else "❌ دریافت اطلاعات لینک ناموفق بود؛ علت دقیق مشخص نیست.")
         await _notify_error(status_msg, err, bot=bot, chat_id=message.chat.id, fallback_msg=message)
         return
 
@@ -1159,6 +1256,9 @@ async def cmd_download_url(
             "<code>/dl https://instagram.com/reel/...</code>"
         )
         return
+    if is_bare_file_url(url):
+        await transfer_file(message, url, bot, settings)
+        return
     await _handle_url_input(message, url, bot, session, settings)
 
 
@@ -1258,7 +1358,7 @@ async def upload_cookie_file(message: Message, bot: Bot, session: AsyncSession) 
 
 
 class ContainsMediaUrlFilter(BaseFilter):
-    """Filter that matches media URLs. In groups, strictly matches only supported platforms."""
+    """Match supported media sites and direct file links in groups."""
 
     async def __call__(self, message: Message) -> bool | dict[str, Any]:
         text = (message.text or "").strip()
@@ -1272,10 +1372,8 @@ class ContainsMediaUrlFilter(BaseFilter):
             return False
 
         is_group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
-        # In groups/supergroups, ONLY react to supported downloader platforms.
-        # Regular chat messages containing non-media links are ignored. In
-        # private chat any public link is accepted (yt-dlp generic extractor).
-        if is_group and not is_supported_media_url(url):
+        # Ignore unrelated web pages in groups, but allow recognizable file URLs.
+        if is_group and not (is_bare_file_url(url) or is_supported_media_url(url)):
             return False
 
         return {"extracted_url": url}
@@ -1292,7 +1390,10 @@ async def auto_detect_url_message(
     session: AsyncSession,
     settings: Settings,
 ) -> None:
-    """Automatically catch URLs sent as private chat messages in idle state."""
+    """Automatically handle eligible URLs in private chats and groups."""
+    if is_bare_file_url(extracted_url):
+        await transfer_file(message, extracted_url, bot, settings)
+        return
     await _handle_url_input(message, extracted_url, bot, session, settings)
 
 
@@ -1319,6 +1420,7 @@ async def cancel_download(query: CallbackQuery, callback_data: DownloaderCB) -> 
 
 
 @router.callback_query(DownloaderCB.filter())
+@transfer_scope
 async def execute_download(
     query: CallbackQuery,
     callback_data: DownloaderCB,
@@ -1363,7 +1465,6 @@ async def execute_download(
             initial_stage=stage_text,
             session=session,
             replace_msg=msg,
-            auto_tick=not is_pl,
         )
     except Exception as p_exc:
         log.warning("progress_controller_start_failed", error=str(p_exc))

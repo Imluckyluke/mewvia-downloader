@@ -1,0 +1,14 @@
+diff --git a/telegram-bot-api/HttpServer.h b/telegram-bot-api/HttpServer.h
+--- a/telegram-bot-api/HttpServer.h
++++ b/telegram-bot-api/HttpServer.h
+@@ -69,6 +69,9 @@
+   void accept(td::SocketFd fd) final {
++    // A loopback client can wait up to an hour for large MTProto uploads.
++    // Keep the upstream idle timeout on listeners exposed beyond loopback.
++    const auto idle_timeout = ip_address_.rfind("127.", 0) == 0 || ip_address_ == "::1" ? 3660 : IDLE_TIMEOUT;
+     td::create_actor<td::HttpInboundConnection>("HttpInboundConnection", td::BufferedFd<td::SocketFd>(std::move(fd)),
+-                                                MAX_IN_MEMORY_POST_SIZE, MAX_FILE_COUNT, IDLE_TIMEOUT, creator_(),
++                                                MAX_IN_MEMORY_POST_SIZE, MAX_FILE_COUNT, idle_timeout, creator_(),
+                                                 SharedData::get_slow_incoming_http_scheduler_id())
+         .release();
+   }
